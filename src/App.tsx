@@ -29,10 +29,13 @@ import {
   Zap,
 } from "lucide-react";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import LoginScreen from "./components/LoginScreen";
 import { calculateMerchantMetrics, formatPercent, formatRupees, hasMomentOfNeed } from "./lib/metrics";
 import {
   CONSENT_SCOPE,
+  DEMO_LENDER_ID,
   DEMO_MERCHANT,
+  DEMO_MERCHANT_ID,
   makeMockConsents,
   makeMockEntries,
   makeMockLoans,
@@ -40,9 +43,16 @@ import {
   makeStableUuid,
   MOCK_USERS,
 } from "./lib/demo";
+import {
+  clearSession,
+  persistSession,
+  readPledgedLoanIds,
+  readSession,
+  savePledgedLoanIds,
+  type AuthSession,
+} from "./lib/auth";
 import { hasSupabaseConfig, supabase } from "./lib/supabase";
 import type {
-  AppTab,
   CashflowEntry,
   ConsentRecord,
   DemoUser,
@@ -55,6 +65,7 @@ import type {
 
 type DataSource = "live" | "demo";
 type BusyAction = "refresh" | "simulate" | "request" | "consent" | string | null;
+type PortalPage = "overview" | "loans" | "consent" | "discover" | "pledged";
 
 interface NudgeState {
   text: string;
@@ -217,7 +228,10 @@ async function fetchCashflowRows(
 }
 
 function App() {
-  const [activeTab, setActiveTab] = useState<AppTab>("merchant");
+  const [session, setSession] = useState<AuthSession | null>(() => readSession());
+  const [portalPage, setPortalPage] = useState<PortalPage>(() =>
+    readSession()?.role === "lender" ? "discover" : "overview",
+  );
   const [language, setLanguage] = useState<Language>("en");
   const [source, setSource] = useState<DataSource>("demo");
   const [merchant, setMerchant] = useState<DemoUser>(DEMO_MERCHANT);
@@ -239,7 +253,8 @@ function App() {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<BusyAction>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
-  const initialLoadStarted = useRef(false);
+  const [pledgedLoanIds, setPledgedLoanIds] = useState<string[]>([]);
+  const loadedSessionId = useRef<string | null>(null);
 
   const activeConsent = useMemo(
     () =>
@@ -265,10 +280,14 @@ function App() {
   const isBusy = busy !== null;
 
   useEffect(() => {
-    if (initialLoadStarted.current) return;
-    initialLoadStarted.current = true;
+    if (!session) {
+      loadedSessionId.current = null;
+      return;
+    }
+    if (loadedSessionId.current === session.id) return;
+    loadedSessionId.current = session.id;
     void refreshDashboard();
-  }, []);
+  }, [session?.id]);
 
   useEffect(() => {
     if (!toast) return;
@@ -277,7 +296,8 @@ function App() {
   }, [toast]);
 
   async function refreshDashboard(showToast = false): Promise<void> {
-    if (!supabase || !hasSupabaseConfig) {
+    if (!session) return;
+    if (session.localOnly || !supabase || !hasSupabaseConfig) {
       setSource("demo");
       if (showToast) setToast({ message: "Demo data refreshed.", kind: "success" });
       return;
@@ -348,6 +368,25 @@ function App() {
       setLoans(liveLoans);
       setSource("live");
 
+      if (session.role === "lender") {
+        const savedPledges = readPledgedLoanIds(session.id);
+        try {
+          const { data: repaymentRows, error: repaymentError } = await supabase
+            .from("repayments")
+            .select("loan_id")
+            .eq("lender_id", session.id);
+          if (repaymentError) throw repaymentError;
+          const repaymentLoanIds = (repaymentRows ?? [])
+            .map((row) => String(row.loan_id));
+          const mergedPledges = Array.from(new Set([...savedPledges, ...repaymentLoanIds]));
+          setPledgedLoanIds(mergedPledges);
+          savePledgedLoanIds(session.id, mergedPledges);
+        } catch (error) {
+          console.warn("Could not load lender repayment links.", error);
+          setPledgedLoanIds(savedPledges);
+        }
+      }
+
       const consentIsActive = liveConsents.some((record) => record.revoked_at === null);
       if (!consentIsActive) {
         setEntries([]);
@@ -371,6 +410,7 @@ function App() {
         } else {
           setNudge(null);
         }
+
       }
       if (showToast) setToast({ message: "Live Supabase data refreshed.", kind: "success" });
     } catch (error) {
@@ -385,6 +425,87 @@ function App() {
     } finally {
       setBusy((current) => current === "refresh" ? null : current);
     }
+  }
+
+  function handleAuthenticated(nextSession: AuthSession): void {
+    persistSession(nextSession);
+    setToast(null);
+    setSession(nextSession);
+    setPortalPage(nextSession.role === "lender" ? "discover" : "overview");
+    setQuestions({});
+    setAnswers({});
+    setBusy(null);
+    setPledgedLoanIds(readPledgedLoanIds(nextSession.id));
+
+    if (nextSession.localOnly && nextSession.role === "merchant") {
+      const localMerchant: DemoUser = {
+        ...DEMO_MERCHANT,
+        id: nextSession.id,
+        name: nextSession.name,
+        upi_handle: nextSession.email,
+        trust_tier: nextSession.trust_tier,
+      };
+      setMerchant(localMerchant);
+      setUsers([
+        ...MOCK_USERS.filter((user) => user.id !== DEMO_MERCHANT_ID),
+        localMerchant,
+      ]);
+      const localEntries = makeMockEntries().map((entry) => ({
+        ...entry,
+        user_id: nextSession.id,
+      }));
+      setEntries(localEntries);
+      const localLoans = makeMockLoans().map((loan) =>
+        loan.borrower_id === DEMO_MERCHANT_ID
+          ? { ...loan, borrower_id: nextSession.id }
+          : loan,
+      );
+      setLoans(localLoans);
+      const localConsents = makeMockConsents().map((record) => ({
+        ...record,
+        user_id: nextSession.id,
+      }));
+      setConsents(localConsents);
+      const localMetrics = calculateMerchantMetrics(localEntries);
+      setMetrics(localMetrics);
+      setNudge(
+        hasMomentOfNeed(localMetrics)
+          ? { text: localNudge(localMetrics, language), suggestedLoan: localMetrics.suggestedLoan }
+          : null,
+      );
+      return;
+    }
+
+    setMerchant(DEMO_MERCHANT);
+    setUsers(MOCK_USERS);
+    const mockEntries = makeMockEntries();
+    setEntries(mockEntries);
+    const mockMetrics = calculateMerchantMetrics(mockEntries);
+    setMetrics(mockMetrics);
+    setLoans(makeMockLoans());
+    setConsents(makeMockConsents());
+    setNudge(
+      hasMomentOfNeed(mockMetrics)
+        ? { text: localNudge(mockMetrics, language), suggestedLoan: mockMetrics.suggestedLoan }
+        : null,
+    );
+    if (nextSession.role === "lender" && nextSession.id === DEMO_LENDER_ID) {
+      const seededPledges = [
+        ...readPledgedLoanIds(nextSession.id),
+        "40000000-0000-0000-0000-000000000001",
+      ];
+      const uniquePledges = Array.from(new Set(seededPledges));
+      setPledgedLoanIds(uniquePledges);
+      savePledgedLoanIds(nextSession.id, uniquePledges);
+    }
+  }
+
+  function handleSignOut(): void {
+    clearSession();
+    window.speechSynthesis?.cancel();
+    setSession(null);
+    setToast(null);
+    setBusy(null);
   }
 
   async function requestNudge(
@@ -552,7 +673,7 @@ function App() {
         setLoans((current) => [mockLoan, ...current]);
       }
       setToast({ message: "Shortfall request added to the lender marketplace.", kind: "success" });
-      setActiveTab("lender");
+      setPortalPage("loans");
     } catch (error) {
       console.error("Could not create the loan request.", error);
       setToast({ message: "Could not create the request. Check the Supabase insert policy.", kind: "error" });
@@ -580,6 +701,11 @@ function App() {
           item.id === loan.id ? { ...item, status: nextStatus } : item,
         ),
       );
+      if (nextStatus === "matched" && session?.role === "lender") {
+        const nextPledges = Array.from(new Set([...pledgedLoanIds, loan.id]));
+        setPledgedLoanIds(nextPledges);
+        savePledgedLoanIds(session.id, nextPledges);
+      }
       setToast({
         message: `Loan status updated to ${nextStatus}.`,
         kind: "success",
@@ -777,25 +903,35 @@ function App() {
 
   const activeLanguage = LANGUAGES.find((item) => item.id === language) ?? LANGUAGES[0];
 
+  if (!session) {
+    return <LoginScreen onAuthenticated={handleAuthenticated} />;
+  }
+
+  const pageHeading = session.role === "merchant"
+    ? portalPage === "loans"
+      ? "Loans & Slow-Day Shield"
+      : portalPage === "consent"
+        ? "DPDP Consent Center"
+        : "Overview & Cash Flow"
+    : portalPage === "pledged"
+      ? "My Pledged Loans"
+      : "Discover Borrowers";
+
   return (
     <div className="min-h-screen bg-slate text-slate-800">
       <header className="topbar">
         <div className="topbar-inner">
-          <a className="brand-lockup" href="#" onClick={(event) => event.preventDefault()}>
+          <div className="brand-lockup">
             <div className="brand-mark" aria-hidden="true">
               <span className="brand-mark-cyan" />
               <span className="brand-mark-blue" />
             </div>
             <span className="brand-title">PAYTM <b>SETU</b></span>
-          </a>
-          <div className="hidden min-w-0 flex-1 border-l border-white/15 pl-5 md:block">
-            <p className="truncate text-sm font-semibold text-white/95">
-              AI-Powered P2P Merchant Credit Discovery &amp; Matching
-            </p>
-            <span className="mt-1 inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-[0.12em] text-cyan-100">
-              <ShieldCheck size={12} /> PS 3 — NBFC-P2P Discovery Layer
-            </span>
           </div>
+          <span className="portal-role-badge">
+            {session.role === "merchant" ? <Store size={13} /> : <Landmark size={13} />}
+            {session.role === "merchant" ? "Merchant Portal" : "Lender Portal"}
+          </span>
           <div className="ml-auto flex items-center gap-2 sm:gap-3">
             <span className={`connection-pill ${source === "live" ? "connection-live" : ""}`}>
               <span className="connection-dot" />
@@ -814,21 +950,27 @@ function App() {
               </select>
               <ChevronDown size={14} />
             </label>
+            <div className="topbar-user">
+              <span className="topbar-user-avatar">{session.name.slice(0, 1).toUpperCase()}</span>
+              <span className="topbar-user-name">{session.name}</span>
+            </div>
+            <button className="topbar-signout" onClick={handleSignOut}>
+              <LockKeyhole size={14} />
+              <span>Switch Account / Sign Out</span>
+            </button>
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-[1440px] px-4 pb-14 pt-6 sm:px-7 lg:px-10">
-        <div className="mobile-project-title md:hidden">
-          <p>AI-Powered P2P Merchant Credit Discovery &amp; Matching</p>
-          <span>PS 3 — NBFC-P2P Discovery Layer</span>
-        </div>
         <section className="page-intro">
           <div>
             <p className="eyebrow"><span className="eyebrow-line" /> CREDIT, AT THE RIGHT MOMENT</p>
-            <h1>Good morning, <span>{merchant.name.split(" ")[0]}.</span></h1>
+            <h1>{pageHeading}</h1>
             <p className="intro-copy">
-              Consented cash-flow insights, clear risk summaries, and direct borrower matching.
+              {session.role === "merchant"
+                ? "Your consented cash-flow insights and flexible credit options, all in one place."
+                : "Explore consented borrower summaries and track your individual P2P commitments."}
             </p>
           </div>
           <button
@@ -841,49 +983,48 @@ function App() {
           </button>
         </section>
 
-        <nav className="tab-bar" aria-label="Main views">
-          <TabButton
-            active={activeTab === "merchant"}
-            icon={<Store size={17} />}
-            onClick={() => setActiveTab("merchant")}
-          >
-            Merchant View
-          </TabButton>
-          <TabButton
-            active={activeTab === "lender"}
-            icon={<Landmark size={17} />}
-            onClick={() => setActiveTab("lender")}
-          >
-            Lender View{" "}
-            <span className="tab-count">{loans.length}</span>
-          </TabButton>
-          <TabButton
-            active={activeTab === "consent"}
-            icon={<ShieldCheck size={17} />}
-            onClick={() => setActiveTab("consent")}
-          >
-            DPDP Consent Center
-          </TabButton>
+        <nav className="portal-nav" aria-label={`${session.role} portal pages`}>
+          {session.role === "merchant" ? (
+            <>
+              <PortalNavButton active={portalPage === "overview"} icon={<Activity size={16} />} onClick={() => setPortalPage("overview")}>Overview &amp; Cash Flow</PortalNavButton>
+              <PortalNavButton active={portalPage === "loans"} icon={<Wallet size={16} />} onClick={() => setPortalPage("loans")}>Loans &amp; Slow-Day Shield</PortalNavButton>
+              <PortalNavButton active={portalPage === "consent"} icon={<ShieldCheck size={16} />} onClick={() => setPortalPage("consent")}>DPDP Consent Center</PortalNavButton>
+            </>
+          ) : (
+            <>
+              <PortalNavButton active={portalPage === "discover"} icon={<Landmark size={16} />} onClick={() => setPortalPage("discover")}>Discover Borrowers</PortalNavButton>
+              <PortalNavButton active={portalPage === "pledged"} icon={<Handshake size={16} />} onClick={() => setPortalPage("pledged")}>
+                My Pledged Loans <span className="portal-nav-count">{pledgedLoanIds.length}</span>
+              </PortalNavButton>
+            </>
+          )}
         </nav>
 
-        {activeTab === "merchant" && (
+        {session.role === "merchant" && portalPage === "overview" && (
           <MerchantView
             merchant={merchant}
             metrics={metrics}
             nudge={nudge}
             activeConsent={Boolean(activeConsent)}
             source={source}
-            repaymentMode={repaymentMode}
             busy={busy}
             languageLabel={activeLanguage.label}
             onSimulate={() => void handleSimulateSlowWeek()}
             onRequestLoan={() => void handleRequestLoan()}
-            onRepaymentMode={setRepaymentMode}
             onSpeak={speakSummary}
-            onConsent={() => setActiveTab("consent")}
+            onConsent={() => setPortalPage("consent")}
           />
         )}
-        {activeTab === "lender" && (
+        {session.role === "merchant" && portalPage === "loans" && (
+          <MerchantLoansView
+            loans={loans}
+            merchantId={merchant.id}
+            repaymentMode={repaymentMode}
+            onRepaymentMode={setRepaymentMode}
+            onSpeak={speakSummary}
+          />
+        )}
+        {session.role === "lender" && portalPage === "discover" && (
           <LenderView
             loans={loans}
             borrowerById={borrowerById}
@@ -901,7 +1042,16 @@ function App() {
             onSpeak={speakSummary}
           />
         )}
-        {activeTab === "consent" && (
+        {session.role === "lender" && portalPage === "pledged" && (
+          <PledgedLoansView
+            loans={loans}
+            pledgedLoanIds={pledgedLoanIds}
+            borrowerById={borrowerById}
+            busy={busy}
+            onStatus={(loan, status) => void handleLoanStatus(loan, status)}
+          />
+        )}
+        {session.role === "merchant" && portalPage === "consent" && (
           <ConsentView
             merchant={merchant}
             consents={consentHistory}
@@ -932,7 +1082,7 @@ function App() {
   );
 }
 
-function TabButton({
+function PortalNavButton({
   active,
   children,
   icon,
@@ -945,10 +1095,9 @@ function TabButton({
 }) {
   return (
     <button
-      className={`tab-button ${active ? "tab-button-active" : ""}`}
+      className={`portal-nav-button ${active ? "portal-nav-button-active" : ""}`}
       onClick={onClick}
-      role="tab"
-      aria-selected={active}
+      aria-current={active ? "page" : undefined}
     >
       {icon}
       <span>{children}</span>
@@ -994,12 +1143,10 @@ function MerchantView({
   nudge,
   activeConsent,
   source,
-  repaymentMode,
   busy,
   languageLabel,
   onSimulate,
   onRequestLoan,
-  onRepaymentMode,
   onSpeak,
   onConsent,
 }: {
@@ -1008,12 +1155,10 @@ function MerchantView({
   nudge: NudgeState | null;
   activeConsent: boolean;
   source: DataSource;
-  repaymentMode: "fixed" | "sales";
   busy: BusyAction;
   languageLabel: string;
   onSimulate: () => void;
   onRequestLoan: () => void;
-  onRepaymentMode: (mode: "fixed" | "sales") => void;
   onSpeak: (text: string) => Promise<void>;
   onConsent: () => void;
 }) {
@@ -1079,10 +1224,16 @@ function MerchantView({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2>{merchant.name}</h2>
-            <span className="verified-badge"><BadgeCheck size={13} /> Verified merchant</span>
+            <span className="verified-badge">
+              <BadgeCheck size={13} />
+              {merchant.trust_tier > 1 ? "Verified merchant" : "Local demo profile"}
+            </span>
             <span className="tier-badge">Trust Tier {merchant.trust_tier}</span>
           </div>
-          <p>Mumbai, Maharashtra <span className="identity-divider">·</span> QR cash-flow insights</p>
+          <p>
+            {merchant.trust_tier > 1 ? "Mumbai, Maharashtra" : "Sample QR cash-flow data"}
+            <span className="identity-divider">·</span> QR cash-flow insights
+          </p>
         </div>
         <div className={`consent-chip ${activeConsent ? "consent-chip-active" : "consent-chip-revoked"}`}>
           {activeConsent ? <ShieldCheck size={14} /> : <LockKeyhole size={14} />}
@@ -1158,6 +1309,91 @@ function MerchantView({
           )}
         </section>
       </div>
+
+      <div className="compliance-strip">
+        <ShieldCheck size={17} />
+        <span>Discovery only. KYC, exposure checks and T+1 escrow settlement are handled by a licensed NBFC-P2P partner.</span>
+        <span className="compliance-divider" />
+        <b>No pooled funds</b>
+        <span className="compliance-divider" />
+        <b>No guaranteed returns</b>
+      </div>
+    </div>
+  );
+}
+
+function MerchantLoansView({
+  loans,
+  merchantId,
+  repaymentMode,
+  onRepaymentMode,
+  onSpeak,
+}: {
+  loans: LoanRequest[];
+  merchantId: string;
+  repaymentMode: "fixed" | "sales";
+  onRepaymentMode: (mode: "fixed" | "sales") => void;
+  onSpeak: (text: string) => Promise<void>;
+}) {
+  const merchantLoans = loans.filter(
+    (loan) => loan.borrower_id === merchantId && loan.status !== "repaid",
+  );
+  const activeTotal = merchantLoans.reduce(
+    (total, loan) => total + Number(loan.total_repayable),
+    0,
+  );
+
+  return (
+    <div className="view-stack">
+      <section className="loan-overview-banner">
+        <div>
+          <span className="section-kicker">YOUR CREDIT JOURNEY</span>
+          <h2>Requests and repayment, clearly laid out.</h2>
+          <p>Every request has a fixed total obligation. Sales-linked repayment changes the pace, never the agreed amount.</p>
+        </div>
+        <div className="loan-overview-stats">
+          <div><b>{merchantLoans.length}</b><span>active requests</span></div>
+          <i />
+          <div><b>{formatRupees(activeTotal)}</b><span>fixed total repayable</span></div>
+        </div>
+      </section>
+
+      <section className="merchant-request-list" aria-label="Merchant loan requests">
+        {merchantLoans.length > 0 ? merchantLoans.map((loan) => {
+          const card = mockRiskCard(loan);
+          return (
+            <article className="merchant-loan-row" key={loan.id}>
+              <div className="merchant-loan-icon"><Wallet size={18} /></div>
+              <div className="merchant-loan-main">
+                <div className="merchant-loan-title">
+                  <h3>{card.headline}</h3>
+                  <RiskTier tier={loan.risk_tier} />
+                  <StatusBadge status={loan.status} />
+                </div>
+                <p>{card.summary}</p>
+                <div className="merchant-loan-meta">
+                  <span>Principal <b>{formatRupees(loan.requested_amount)}</b></span>
+                  <span>Agreed fee <b>{formatRupees(loan.fee_amount)}</b></span>
+                  <span>Fixed total <b>{formatRupees(loan.total_repayable)}</b></span>
+                  <span>Repayment <b>{loan.repayment_mode === "sales_linked" ? "Sales-linked 10%" : "Fixed EMI"}</b></span>
+                </div>
+              </div>
+              <button
+                className="listen-button merchant-loan-listen"
+                onClick={() => void onSpeak(`${card.headline}. ${card.summary} Fixed total repayment ${formatRupees(loan.total_repayable)}.`)}
+              >
+                <Headphones size={14} /> Listen
+              </button>
+            </article>
+          );
+        }) : (
+          <div className="merchant-loan-empty">
+            <Wallet size={21} />
+            <b>No active loan requests yet</b>
+            <span>When you request a suggested shortfall, it will appear here for lender discovery.</span>
+          </div>
+        )}
+      </section>
 
       <section className="panel repayment-panel">
         <div className="section-heading repayment-heading">
@@ -1461,6 +1697,93 @@ function LenderView({
           );
         })}
       </section>
+    </div>
+  );
+}
+
+function PledgedLoansView({
+  loans,
+  pledgedLoanIds,
+  borrowerById,
+  busy,
+  onStatus,
+}: {
+  loans: LoanRequest[];
+  pledgedLoanIds: string[];
+  borrowerById: Map<string, DemoUser>;
+  busy: BusyAction;
+  onStatus: (loan: LoanRequest, status: LoanStatus) => void;
+}) {
+  const pledged = loans.filter((loan) => pledgedLoanIds.includes(loan.id));
+  const totalPledged = pledged.reduce((sum, loan) => sum + Number(loan.requested_amount), 0);
+  const activeCount = pledged.filter((loan) => loan.status !== "repaid").length;
+  const repaidCount = pledged.filter((loan) => loan.status === "repaid").length;
+
+  return (
+    <div className="view-stack">
+      <section className="pledged-summary">
+        <div>
+          <span className="section-kicker">INDIVIDUAL COMMITMENTS</span>
+          <h2>My Pledged Loans</h2>
+          <p>Track only the individual borrower requests you selected.</p>
+        </div>
+        <div className="pledged-summary-metrics">
+          <div><b>{formatRupees(totalPledged)}</b><span>Total pledged</span></div>
+          <div><b>{activeCount}</b><span>Active loans</span></div>
+          <div><b>{repaidCount}</b><span>Repaid</span></div>
+        </div>
+      </section>
+
+      {pledged.length ? (
+        <section className="pledged-loan-list" aria-label="Pledged loan requests">
+          {pledged.map((loan) => {
+            const borrower = borrowerById.get(loan.borrower_id);
+            const nextStatus = STATUS_FLOW[loan.status];
+            const loading = busy === `loan-${loan.id}`;
+            return (
+              <article className="pledged-loan-row" key={loan.id}>
+                <div className="pledged-borrower-avatar">{borrower?.name.slice(0, 1) ?? "M"}</div>
+                <div className="pledged-loan-details">
+                  <div className="pledged-loan-heading">
+                    <h3>{borrower?.name ?? "Verified merchant"}</h3>
+                    <RiskTier tier={loan.risk_tier} />
+                    <StatusBadge status={loan.status} />
+                  </div>
+                  <p>{mockRiskCard(loan).headline} · Fixed total {formatRupees(loan.total_repayable)}</p>
+                  <span>Principal {formatRupees(loan.requested_amount)} <i /> Agreed fee {formatRupees(loan.fee_amount)}</span>
+                </div>
+                <div className="pledged-actions">
+                  {nextStatus ? (
+                    <button className="button button-outline button-small" disabled={loading} onClick={() => onStatus(loan, nextStatus)}>
+                      {loading ? <RefreshCw size={14} className="animate-spin" /> : <ArrowRight size={14} />}
+                      {nextStatus === "disbursed" ? "Mark disbursed" : "Start repayment"}
+                    </button>
+                  ) : loan.status === "repaying" ? (
+                    <>
+                      <button className="button button-outline button-small" disabled={loading} onClick={() => onStatus(loan, "repaid")}>Mark repaid</button>
+                      <button className="button button-danger button-small" disabled={loading} onClick={() => onStatus(loan, "overdue")}>Mark overdue</button>
+                    </>
+                  ) : (
+                    <span className="terminal-label"><CheckCircle2 size={14} /> {loan.status === "overdue" ? "Needs attention" : "Lifecycle complete"}</span>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </section>
+      ) : (
+        <div className="pledged-empty">
+          <Handshake size={23} />
+          <b>No pledged loans yet</b>
+          <span>Browse individual borrower requests and pledge to a borrower to track it here.</span>
+        </div>
+      )}
+
+      <div className="lender-compliance">
+        <ShieldCheck size={18} />
+        <p><b>Individual borrower selection only.</b> No pooled funds or guaranteed returns. KYC and T+1 escrow are handled by a licensed NBFC-P2P partner.</p>
+        <span>PARTNER ROUTE</span>
+      </div>
     </div>
   );
 }
