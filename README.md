@@ -181,15 +181,18 @@ New Remaining Balance = Remaining Balance - Daily Deduction
 git clone [https://github.com/palsulearav/paytm-setu.git](https://github.com/palsulearav/paytm-setu.git)
 cd paytm-setu
 npm install
+npm run build
 npm run dev
 ```
 
-Create a `.env` file with your Supabase project credentials:
+Copy `.env.example` to `.env.local` and add your Supabase project credentials. Without them, the frontend opens in local demo mode.
 
 ```env
 VITE_SUPABASE_URL=your_supabase_project_url
 VITE_SUPABASE_ANON_KEY=your_supabase_anon_key
 ```
+
+Run the Supabase demo seed SQL before connecting live data. The frontend calls the `paytm-setu-ai` Edge Function for nudges, lender Q&A, and speech scripts when it is deployed.
 
 ---
 

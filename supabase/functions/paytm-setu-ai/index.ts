@@ -1,0 +1,594 @@
+import { createClient } from "npm:@supabase/supabase-js@2";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
+const PAGE_SIZE = 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const CONSENT_SCOPE = "qr_cashflow_aggregated_summary";
+const MERCHANT_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type Mode = "risk_card" | "nudge" | "qa" | "tts";
+type Language = "en" | "hi" | "mr";
+type EntryType = "inflow" | "outflow";
+
+interface RequestBody {
+  mode?: unknown;
+  merchant_id?: unknown;
+  loan_id?: unknown;
+  question?: unknown;
+  lang?: unknown;
+  text?: unknown;
+}
+
+interface CashflowEntry {
+  amount: number | string;
+  entry_type: EntryType;
+  counterparty_hash: string;
+  occurred_at: string;
+}
+
+interface UpcomingBill {
+  amount: number;
+  predicted_date: string;
+  days_until_due: number;
+}
+
+interface MerchantStats {
+  baseline_daily_avg: number;
+  current_daily_avg: number;
+  cashflow_dip_pct: number | null;
+  consistency_score: number;
+  unique_payer_count: number;
+  unique_payer_ratio: number;
+  net_surplus: number;
+  safe_loan_cap: number;
+  upcoming_bill: UpcomingBill | null;
+  current_balance: number;
+  projected_gap: number;
+  suggested_loan: number;
+}
+
+interface RiskCard {
+  headline: string;
+  summary: string;
+  strengths: string[];
+  watchout: string;
+}
+
+function isRiskCard(value: unknown): value is RiskCard {
+  return isRecord(value) &&
+    typeof value.headline === "string" &&
+    typeof value.summary === "string" &&
+    Array.isArray(value.strengths) &&
+    value.strengths.every((item) => typeof item === "string") &&
+    typeof value.watchout === "string";
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getLanguage(value: unknown): Language {
+  return value === "hi" || value === "mr" ? value : "en";
+}
+
+function roundMoney(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function formatRupees(value: number): string {
+  return `₹${Math.round(value).toLocaleString("en-IN")}`;
+}
+
+function detectUpcomingBill(
+  outflows: CashflowEntry[],
+  now: Date,
+): UpcomingBill | null {
+  const grouped = new Map<string, CashflowEntry[]>();
+  for (const entry of outflows) {
+    const group = grouped.get(entry.counterparty_hash) ?? [];
+    group.push(entry);
+    grouped.set(entry.counterparty_hash, group);
+  }
+
+  const candidates: UpcomingBill[] = [];
+  for (const occurrences of grouped.values()) {
+    if (occurrences.length < 2) continue;
+    occurrences.sort(
+      (a, b) => Date.parse(a.occurred_at) - Date.parse(b.occurred_at),
+    );
+
+    const gaps: number[] = [];
+    for (let index = 1; index < occurrences.length; index++) {
+      gaps.push(
+        (Date.parse(occurrences[index].occurred_at) -
+          Date.parse(occurrences[index - 1].occurred_at)) /
+          DAY_MS,
+      );
+    }
+
+    const averageGap = gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length;
+    if (
+      averageGap <= 0 ||
+      gaps.some((gap) => Math.abs(gap - averageGap) > Math.max(2, averageGap * 0.2))
+    ) {
+      continue;
+    }
+
+    const lastOccurrence = occurrences[occurrences.length - 1];
+    const predictedDate = new Date(
+      Date.parse(lastOccurrence.occurred_at) + averageGap * DAY_MS,
+    );
+    const daysUntilDue = Math.ceil(
+      (predictedDate.getTime() - now.getTime()) / DAY_MS,
+    );
+    if (daysUntilDue < 1 || daysUntilDue > 3) continue;
+
+    const averageAmount =
+      occurrences.reduce((sum, entry) => sum + Number(entry.amount), 0) /
+      occurrences.length;
+    candidates.push({
+      amount: roundMoney(averageAmount),
+      predicted_date: predictedDate.toISOString().slice(0, 10),
+      days_until_due: daysUntilDue,
+    });
+  }
+
+  return candidates.sort((a, b) => a.days_until_due - b.days_until_due)[0] ?? null;
+}
+
+async function fetchAllOutflows(
+  supabase: ReturnType<typeof createClient>,
+  merchantId: string,
+): Promise<CashflowEntry[]> {
+  const rows: CashflowEntry[] = [];
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from("cashflow_entries")
+      .select("amount, entry_type, counterparty_hash, occurred_at")
+      .eq("user_id", merchantId)
+      .eq("entry_type", "outflow")
+      .order("occurred_at", { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1);
+    if (error) throw new Error(`Could not load supplier outflows: ${error.message}`);
+    const page = (data ?? []) as CashflowEntry[];
+    rows.push(...page);
+    if (page.length < PAGE_SIZE) return rows;
+  }
+}
+
+async function fetchRecentEntries(
+  supabase: ReturnType<typeof createClient>,
+  merchantId: string,
+  since: string,
+): Promise<CashflowEntry[]> {
+  const rows: CashflowEntry[] = [];
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from("cashflow_entries")
+      .select("amount, entry_type, counterparty_hash, occurred_at")
+      .eq("user_id", merchantId)
+      .gte("occurred_at", since)
+      .order("occurred_at", { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1);
+    if (error) throw new Error(`Could not load recent cashflows: ${error.message}`);
+    const page = (data ?? []) as CashflowEntry[];
+    rows.push(...page);
+    if (page.length < PAGE_SIZE) return rows;
+  }
+}
+
+async function calculateStats(
+  supabase: ReturnType<typeof createClient>,
+  merchantId: string,
+): Promise<MerchantStats> {
+  const now = new Date();
+  const thirtyDaysAgo = new Date(now.getTime() - 30 * DAY_MS).toISOString();
+  const sevenDaysAgo = new Date(now.getTime() - 7 * DAY_MS).toISOString();
+
+  const [recentResult, outflows] = await Promise.all([
+    fetchRecentEntries(supabase, merchantId, thirtyDaysAgo),
+    fetchAllOutflows(supabase, merchantId),
+  ]);
+
+  const recentEntries = recentResult;
+  const inflows = recentEntries.filter((entry) => entry.entry_type === "inflow");
+  const recentOutflows = recentEntries.filter(
+    (entry) => entry.entry_type === "outflow",
+  );
+  const sevenDayCutoff = Date.parse(sevenDaysAgo);
+  const baselineTotal = inflows.reduce(
+    (sum, entry) => sum + Number(entry.amount),
+    0,
+  );
+  const currentTotal = inflows
+    .filter((entry) => Date.parse(entry.occurred_at) >= sevenDayCutoff)
+    .reduce((sum, entry) => sum + Number(entry.amount), 0);
+  const baselineDailyAvg = baselineTotal / 30;
+  const currentDailyAvg = currentTotal / 7;
+  const inflowDays = new Set(
+    inflows.map((entry) => new Date(entry.occurred_at).toISOString().slice(0, 10)),
+  );
+  const uniquePayers = new Set(inflows.map((entry) => entry.counterparty_hash));
+  const totalOutflows = recentOutflows.reduce(
+    (sum, entry) => sum + Number(entry.amount),
+    0,
+  );
+  const netSurplus = roundMoney(baselineTotal - totalOutflows);
+  const safeLoanCap = Math.max(0, Math.round(netSurplus * 0.4));
+  const upcomingBill = detectUpcomingBill(outflows, now);
+  const currentBalance = netSurplus;
+  const projectedGap = upcomingBill
+    ? roundMoney(upcomingBill.amount - currentBalance)
+    : 0;
+  const suggestedLoan = Math.max(
+    0,
+    Math.min(
+      projectedGap > 0 ? projectedGap : safeLoanCap * 0.5,
+      safeLoanCap,
+    ),
+  );
+
+  return {
+    baseline_daily_avg: roundMoney(baselineDailyAvg),
+    current_daily_avg: roundMoney(currentDailyAvg),
+    cashflow_dip_pct:
+      baselineDailyAvg > 0
+        ? roundMoney(((baselineDailyAvg - currentDailyAvg) / baselineDailyAvg) * 100)
+        : null,
+    consistency_score: inflowDays.size / 30,
+    unique_payer_count: uniquePayers.size,
+    unique_payer_ratio:
+      inflows.length > 0 ? uniquePayers.size / inflows.length : 0,
+    net_surplus: netSurplus,
+    safe_loan_cap: safeLoanCap,
+    upcoming_bill: upcomingBill,
+    current_balance: currentBalance,
+    projected_gap: projectedGap,
+    suggested_loan: roundMoney(suggestedLoan),
+  };
+}
+
+function fallbackRiskCard(stats: MerchantStats): RiskCard {
+  const strengths: string[] = [];
+  if (stats.consistency_score > 0) {
+    strengths.push(
+      `QR inflows were recorded on ${Math.round(stats.consistency_score * 30)} of the last 30 days.`,
+    );
+  }
+  if (stats.unique_payer_count > 0) {
+    strengths.push(
+      `${stats.unique_payer_count} distinct hashed payers appear in recent inflows.`,
+    );
+  }
+
+  return {
+    headline: "Cash-flow summary based on recorded activity",
+    summary:
+      `The 30-day average QR inflow is ${formatRupees(stats.baseline_daily_avg)} per day; ` +
+      `the 7-day average is ${formatRupees(stats.current_daily_avg)} per day.`,
+    strengths,
+    watchout:
+      stats.cashflow_dip_pct === null
+        ? "There is not enough recent inflow data to calculate a cash-flow dip."
+        : `The calculated cash-flow dip is ${stats.cashflow_dip_pct}%. This summary is not a lending decision.`,
+  };
+}
+
+function fallbackNudge(stats: MerchantStats, language: Language): string {
+  const dipText =
+    stats.cashflow_dip_pct === null
+      ? "There is not enough QR inflow history to calculate a cash-flow dip."
+      : `QR inflows average ${formatRupees(stats.baseline_daily_avg)} per day over 30 days and ${formatRupees(stats.current_daily_avg)} over 7 days, a ${stats.cashflow_dip_pct}% dip.`;
+  const billText = stats.upcoming_bill
+    ? `A supplier bill of about ${formatRupees(stats.upcoming_bill.amount)} is expected in ${stats.upcoming_bill.days_until_due} days.`
+    : "";
+  const reason = [dipText, billText].filter(Boolean).join(" ");
+  const loanText =
+    stats.suggested_loan > 0
+      ? `A P2P loan of up to ${formatRupees(stats.suggested_loan)} is suggested, with a fixed total and flexible repayment of 10% of daily QR sales without bounce fees.`
+      : "No loan amount is suggested by the current cash-flow figures.";
+
+  if (language === "hi") {
+    const first = stats.upcoming_bill
+      ? `${formatRupees(stats.upcoming_bill.amount)} का सप्लायर बिल लगभग ${stats.upcoming_bill.days_until_due} दिनों में आने की उम्मीद है।`
+      : stats.cashflow_dip_pct === null
+      ? "QR आय के आधार पर नकदी प्रवाह में गिरावट की गणना के लिए पर्याप्त जानकारी नहीं है।"
+      : `QR आय का दैनिक औसत पिछले 30 दिनों में ${formatRupees(stats.baseline_daily_avg)} और पिछले 7 दिनों में ${formatRupees(stats.current_daily_avg)} रहा, यानी ${stats.cashflow_dip_pct}% की गिरावट।`;
+    const second = stats.suggested_loan > 0
+      ? `${formatRupees(stats.suggested_loan)} तक का P2P ऋण सुझाया गया है; कुल भुगतान तय रहेगा और दैनिक QR बिक्री का 10% लचीले रूप से चुकाया जाएगा, बिना बाउंस शुल्क के।`
+      : "मौजूदा नकदी प्रवाह के आधार पर कोई ऋण राशि सुझाई नहीं गई है।";
+    return `${first} ${second}`;
+  }
+
+  if (language === "mr") {
+    const first = stats.upcoming_bill
+      ? `${formatRupees(stats.upcoming_bill.amount)} चे पुरवठादार बिल साधारण ${stats.upcoming_bill.days_until_due} दिवसांत अपेक्षित आहे.`
+      : stats.cashflow_dip_pct === null
+      ? "QR उत्पन्नातील घट मोजण्यासाठी पुरेशी माहिती उपलब्ध नाही."
+      : `QR उत्पन्नाची दैनिक सरासरी मागील 30 दिवसांत ${formatRupees(stats.baseline_daily_avg)} आणि मागील 7 दिवसांत ${formatRupees(stats.current_daily_avg)} होती; घट ${stats.cashflow_dip_pct}% आहे.`;
+    const second = stats.suggested_loan > 0
+      ? `${formatRupees(stats.suggested_loan)} पर्यंतचे P2P कर्ज सुचवले आहे; एकूण परतफेड निश्चित असून दैनिक QR विक्रीच्या 10% प्रमाणे लवचिक परतफेड आणि बाउन्स शुल्क नाही.`
+      : "सध्याच्या रोख प्रवाहाच्या आकड्यांवरून कर्जाची रक्कम सुचवलेली नाही.";
+    return `${first} ${second}`;
+  }
+
+  return `${reason} ${loanText}`;
+}
+
+function fallbackAnswer(stats: MerchantStats, question: string): string {
+  const lowerQuestion = question.toLowerCase();
+  if (/\b(return|returns|yield|profit)\b/.test(lowerQuestion)) {
+    return `Recent 30-day net cashflow is ${formatRupees(stats.net_surplus)}, and the suggested loan amount is ${formatRupees(stats.suggested_loan)}. Returns are not guaranteed.`;
+  }
+
+  const dropMatch = lowerQuestion.match(/(\d+(?:\.\d+)?)\s*%/);
+  if (dropMatch && /\b(drop|fall|decreas|slow)\b/.test(lowerQuestion)) {
+    const drop = Number(dropMatch[1]);
+    const simulated = roundMoney(
+      Math.max(0, stats.current_daily_avg * (1 - drop / 100)),
+    );
+    return `A ${drop}% drop from the current daily QR average of ${formatRupees(stats.current_daily_avg)} would be ${formatRupees(simulated)} per day. The recorded 30-day net cashflow is ${formatRupees(stats.net_surplus)}; this is a calculation, not a repayment guarantee.`;
+  }
+
+  return `The 30-day daily QR average is ${formatRupees(stats.baseline_daily_avg)}, the current 7-day average is ${formatRupees(stats.current_daily_avg)}, and net cashflow is ${formatRupees(stats.net_surplus)}. The suggested loan amount is ${formatRupees(stats.suggested_loan)}; this data alone cannot verify other details.`;
+}
+
+function getPrompt(mode: Mode, language: Language): string {
+  switch (mode) {
+    case "risk_card":
+      return "Credit summary engine for RBI-compliant NBFC-P2P discovery. Use ONLY provided JSON stats. No guaranteed returns, no pooled funds, no filler. Return valid JSON only: {\"headline\":string,\"summary\":string,\"strengths\":string[],\"watchout\":string}.";
+    case "nudge":
+      return `Concise fintech assistant for small Indian merchants. Use ONLY provided JSON numbers. Write 2 short plain-language sentences explaining the cash-flow dip or upcoming supplier bill and the suggested P2P loan with flexible 10% daily QR repayment (fixed total, no bounce fees). Language: ${language} (en/hi/mr).`;
+    case "qa":
+      return 'Answer lender questions about a single verified merchant using ONLY provided JSON metrics. Rules: max 3 sentences, cite exact ₹ figures, show math if simulating a drop, state "not guaranteed" if asked about returns. If data is missing, say so plainly.';
+    case "tts":
+      return `Convert the input summary into a warm, clear spoken script (max 45 words, no symbols/markdown/URLs, write ₹ amounts naturally for speech) in ${language}-IN (en-IN / hi-IN / mr-IN).`;
+  }
+}
+
+function makeFallback(
+  mode: Mode,
+  stats: MerchantStats | null,
+  body: RequestBody,
+  language: Language,
+): RiskCard | string {
+  if (mode === "tts") return String(body.text).trim();
+  if (!stats) throw new Error("Stats are required for this fallback.");
+  if (mode === "risk_card") return fallbackRiskCard(stats);
+  if (mode === "nudge") return fallbackNudge(stats, language);
+  return fallbackAnswer(stats, String(body.question));
+}
+
+async function generateWithOpenAI(
+  apiKey: string,
+  mode: Mode,
+  userMessage: string,
+  language: Language,
+): Promise<string> {
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: "gpt-4o-mini",
+      temperature: 0.2,
+      max_tokens: mode === "qa" ? 120 : 180,
+      messages: [
+        { role: "system", content: getPrompt(mode, language) },
+        { role: "user", content: userMessage },
+      ],
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`OpenAI returned HTTP ${response.status}.`);
+  }
+  const payload = await response.json();
+  const content = payload?.choices?.[0]?.message?.content;
+  if (typeof content !== "string" || content.trim().length === 0) {
+    throw new Error("OpenAI returned an empty response.");
+  }
+  return content.trim();
+}
+
+async function resolveMerchantId(
+  supabase: ReturnType<typeof createClient>,
+  body: RequestBody,
+): Promise<string | Response> {
+  const merchantId =
+    typeof body.merchant_id === "string" ? body.merchant_id : undefined;
+  const loanId = typeof body.loan_id === "string" ? body.loan_id : undefined;
+
+  if (merchantId && !MERCHANT_ID_PATTERN.test(merchantId)) {
+    return jsonResponse({ error: "merchant_id must be a UUID." }, 400);
+  }
+  if (loanId && !MERCHANT_ID_PATTERN.test(loanId)) {
+    return jsonResponse({ error: "loan_id must be a UUID." }, 400);
+  }
+  if (!merchantId && !loanId) {
+    return jsonResponse(
+      { error: "Provide merchant_id or a loan_id to identify the merchant." },
+      400,
+    );
+  }
+
+  if (!loanId) return merchantId!;
+
+  const { data: loan, error } = await supabase
+    .from("loan_requests")
+    .select("borrower_id")
+    .eq("id", loanId)
+    .maybeSingle();
+  if (error) throw new Error(`Could not load loan: ${error.message}`);
+  if (!loan) return jsonResponse({ error: "Loan not found." }, 404);
+  if (merchantId && merchantId !== loan.borrower_id) {
+    return jsonResponse(
+      { error: "merchant_id does not match the loan borrower." },
+      400,
+    );
+  }
+  return loan.borrower_id;
+}
+
+Deno.serve(async (request: Request): Promise<Response> => {
+  if (request.method === "OPTIONS") {
+    return new Response("ok", { headers: corsHeaders });
+  }
+  if (request.method !== "POST") {
+    return jsonResponse({ error: "Method not allowed." }, 405);
+  }
+
+  let body: RequestBody;
+  try {
+    const parsed: unknown = await request.json();
+    if (!isRecord(parsed)) return jsonResponse({ error: "JSON body must be an object." }, 400);
+    body = parsed as RequestBody;
+  } catch {
+    return jsonResponse({ error: "Request body must be valid JSON." }, 400);
+  }
+
+  const mode = body.mode;
+  if (mode !== "risk_card" && mode !== "nudge" && mode !== "qa" && mode !== "tts") {
+    return jsonResponse(
+      { error: 'mode must be "risk_card", "nudge", "qa", or "tts".' },
+      400,
+    );
+  }
+  if (mode === "qa" && (typeof body.question !== "string" || !body.question.trim())) {
+    return jsonResponse({ error: "question is required for qa mode." }, 400);
+  }
+  if (mode === "tts" && (typeof body.text !== "string" || !body.text.trim())) {
+    return jsonResponse({ error: "text is required for tts mode." }, 400);
+  }
+
+  const language = getLanguage(body.lang);
+  let stats: MerchantStats | null = null;
+
+  try {
+    const supabaseUrl = Deno.env.get("SUPABASE_URL");
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    if (!supabaseUrl || !serviceRoleKey) {
+      console.error("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured.");
+      return jsonResponse({ error: "Supabase service configuration is missing." }, 500);
+    }
+    const supabase = createClient(supabaseUrl, serviceRoleKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+
+    let merchantId: string | null = null;
+    if (mode !== "tts") {
+      const resolved = await resolveMerchantId(supabase, body);
+      if (resolved instanceof Response) return resolved;
+      merchantId = resolved;
+
+      const { data: merchant, error: merchantError } = await supabase
+        .from("users")
+        .select("role")
+        .eq("id", merchantId)
+        .maybeSingle();
+      if (merchantError) {
+        throw new Error(`Could not verify merchant: ${merchantError.message}`);
+      }
+      if (!merchant || merchant.role !== "merchant") {
+        return jsonResponse({ error: "Merchant not found." }, 404);
+      }
+
+      const { data: consent, error: consentError } = await supabase
+        .from("dpdp_consents")
+        .select("id")
+        .eq("user_id", merchantId)
+        .eq("scope", CONSENT_SCOPE)
+        .is("revoked_at", null)
+        .limit(1)
+        .maybeSingle();
+      if (consentError) {
+        throw new Error(`Could not verify DPDP consent: ${consentError.message}`);
+      }
+      if (!consent) {
+        const { data: previousConsent, error: historyError } = await supabase
+          .from("dpdp_consents")
+          .select("revoked_at")
+          .eq("user_id", merchantId)
+          .eq("scope", CONSENT_SCOPE)
+          .not("revoked_at", "is", null)
+          .limit(1)
+          .maybeSingle();
+        if (historyError) {
+          throw new Error(`Could not verify consent history: ${historyError.message}`);
+        }
+        return jsonResponse(
+          previousConsent
+            ? { consent_revoked: true }
+            : { consent_revoked: false, consent_required: true },
+          403,
+        );
+      }
+
+      stats = await calculateStats(supabase, merchantId);
+    }
+
+    const apiKey = Deno.env.get("OPENAI_API_KEY");
+    let result: RiskCard | string;
+    if (!apiKey) {
+      result = makeFallback(mode, stats, body, language);
+    } else {
+      let userMessage: string;
+      if (mode === "risk_card") {
+        userMessage = JSON.stringify(stats);
+      } else if (mode === "nudge" && stats) {
+        userMessage = JSON.stringify({
+          cashflowDipPct: stats.cashflow_dip_pct,
+          baselineDailyAvg: stats.baseline_daily_avg,
+          currentDailyAvg: stats.current_daily_avg,
+          upcomingBill: stats.upcoming_bill,
+          currentBalance: stats.current_balance,
+          suggestedLoan: stats.suggested_loan,
+        });
+      } else if (mode === "qa" && stats) {
+        userMessage = `Metrics=${JSON.stringify(stats)} | Question=${String(body.question).trim()}`;
+      } else {
+        userMessage = String(body.text).trim();
+      }
+
+      try {
+        const generated = await generateWithOpenAI(
+          apiKey,
+          mode,
+          userMessage,
+          language,
+        );
+        if (mode === "risk_card") {
+          const parsed: unknown = JSON.parse(generated);
+          if (!isRiskCard(parsed)) {
+            throw new Error("OpenAI risk card did not match the required JSON shape.");
+          }
+          result = parsed;
+        } else {
+          result = generated;
+        }
+      } catch (error) {
+        console.error("OpenAI generation failed; using deterministic fallback.", error);
+        result = makeFallback(mode, stats, body, language);
+      }
+    }
+
+    return jsonResponse({ mode, merchant_id: merchantId, stats, result });
+  } catch (error) {
+    console.error("Paytm Setu AI function failed.", error);
+    return jsonResponse({ error: "Could not process the request." }, 500);
+  }
+});

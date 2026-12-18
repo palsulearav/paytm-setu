@@ -1,0 +1,1648 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Activity,
+  ArrowDownRight,
+  ArrowRight,
+  ArrowUpRight,
+  BadgeCheck,
+  BellRing,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  CircleAlert,
+  Clock3,
+  Handshake,
+  Headphones,
+  Info,
+  Landmark,
+  LockKeyhole,
+  MessageCircle,
+  RefreshCw,
+  Shield,
+  ShieldCheck,
+  Sparkles,
+  Store,
+  TrendingDown,
+  Users,
+  Wallet,
+  X,
+  Zap,
+} from "lucide-react";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { calculateMerchantMetrics, formatPercent, formatRupees, hasMomentOfNeed } from "./lib/metrics";
+import {
+  CONSENT_SCOPE,
+  DEMO_MERCHANT,
+  makeMockConsents,
+  makeMockEntries,
+  makeMockLoans,
+  makeSeededPayerHashes,
+  makeStableUuid,
+  MOCK_USERS,
+} from "./lib/demo";
+import { hasSupabaseConfig, supabase } from "./lib/supabase";
+import type {
+  AppTab,
+  CashflowEntry,
+  ConsentRecord,
+  DemoUser,
+  Language,
+  LoanRequest,
+  LoanStatus,
+  MerchantMetrics,
+  RiskCardData,
+} from "./lib/types";
+
+type DataSource = "live" | "demo";
+type BusyAction = "refresh" | "simulate" | "request" | "consent" | string | null;
+
+interface NudgeState {
+  text: string;
+  suggestedLoan: number;
+}
+
+interface ToastState {
+  message: string;
+  kind: "success" | "error" | "info";
+}
+
+const LANGUAGES: { id: Language; label: string; speech: string }[] = [
+  { id: "en", label: "English", speech: "en-IN" },
+  { id: "hi", label: "हिन्दी", speech: "hi-IN" },
+  { id: "mr", label: "मराठी", speech: "mr-IN" },
+];
+
+const STATUS_FLOW: Partial<Record<LoanStatus, LoanStatus>> = {
+  matched: "disbursed",
+  disbursed: "repaying",
+};
+
+const QUESTION_STARTERS = [
+  "What if weekend sales drop 20%?",
+  "Why is this merchant Tier A?",
+  "How long to repay at 10% QR?",
+];
+
+const MOCK_INITIAL_ENTRIES = makeMockEntries();
+const MOCK_INITIAL_METRICS = calculateMerchantMetrics(MOCK_INITIAL_ENTRIES);
+
+function localNudge(metrics: MerchantMetrics, language: Language): string {
+  const salesTrend = metrics.cashflowDipPct !== null && metrics.cashflowDipPct < 0
+    ? `increased ${Math.abs(metrics.cashflowDipPct).toFixed(1)}%`
+    : `declined ${Math.abs(metrics.cashflowDipPct ?? 0).toFixed(1)}%`;
+  if (language === "hi") {
+    const reason = metrics.upcomingBill
+      ? `${formatRupees(metrics.upcomingBill.amount)} का सप्लायर बिल लगभग ${metrics.upcomingBill.days_until_due} दिनों में आने की उम्मीद है।`
+      : `पिछले 7 दिनों की QR आय ${salesTrend} है।`;
+    return `${reason} ${formatRupees(metrics.suggestedLoan)} तक का P2P ऋण सुझाया गया है; कुल भुगतान तय रहेगा और दैनिक QR बिक्री का 10% लचीले रूप से चुकाया जाएगा, बिना बाउंस शुल्क के।`;
+  }
+  if (language === "mr") {
+    const reason = metrics.upcomingBill
+      ? `${formatRupees(metrics.upcomingBill.amount)} चे पुरवठादार बिल साधारण ${metrics.upcomingBill.days_until_due} दिवसांत अपेक्षित आहे.`
+      : `मागील 7 दिवसांतील QR उत्पन्न ${salesTrend} आहे.`;
+    return `${reason} ${formatRupees(metrics.suggestedLoan)} पर्यंतचे P2P कर्ज सुचवले आहे; एकूण परतफेड निश्चित असून दैनिक QR विक्रीच्या 10% प्रमाणे लवचिक परतफेड आहे, बाउन्स शुल्क नाही.`;
+  }
+  const reason = metrics.upcomingBill
+    ? `A supplier bill of about ${formatRupees(metrics.upcomingBill.amount)} is expected in ${metrics.upcomingBill.days_until_due} days.`
+    : `QR inflows ${salesTrend} against the 30-day daily average.`;
+  return `${reason} A P2P loan of up to ${formatRupees(metrics.suggestedLoan)} is suggested, with a fixed total and flexible repayment of 10% of daily QR sales, with zero bounce fees.`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseRiskCard(value: unknown): RiskCardData | null {
+  if (
+    !isRecord(value) ||
+    typeof value.headline !== "string" ||
+    typeof value.summary !== "string" ||
+    !Array.isArray(value.strengths) ||
+    !value.strengths.every((item) => typeof item === "string") ||
+    typeof value.watchout !== "string"
+  ) {
+    return null;
+  }
+  return {
+    headline: value.headline,
+    summary: value.summary,
+    strengths: value.strengths,
+    watchout: value.watchout,
+  };
+}
+
+function parseLoan(value: unknown): LoanRequest | null {
+  if (!isRecord(value) || typeof value.id !== "string" || typeof value.borrower_id !== "string") {
+    return null;
+  }
+  const status =
+    value.status === "matched" ||
+    value.status === "disbursed" ||
+    value.status === "repaying" ||
+    value.status === "repaid" ||
+    value.status === "overdue"
+      ? value.status
+      : "open";
+  const riskTier =
+    value.risk_tier === "A" || value.risk_tier === "B" ? value.risk_tier : "C";
+  return {
+    id: value.id,
+    borrower_id: value.borrower_id,
+    requested_amount: Number(value.requested_amount) || 0,
+    fee_amount: Number(value.fee_amount) || 0,
+    total_repayable: Number(value.total_repayable) || 0,
+    repayment_mode: value.repayment_mode === "sales_linked" ? "sales_linked" : "fixed_emi",
+    tenure_days: value.tenure_days === null ? null : Number(value.tenure_days) || null,
+    risk_score: Number(value.risk_score) || 0,
+    risk_tier: riskTier,
+    ai_risk_card: parseRiskCard(value.ai_risk_card),
+    status,
+    created_at: typeof value.created_at === "string" ? value.created_at : new Date().toISOString(),
+  };
+}
+
+function parseConsent(value: unknown): ConsentRecord | null {
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    typeof value.user_id !== "string" ||
+    typeof value.scope !== "string"
+  ) {
+    return null;
+  }
+  return {
+    id: value.id,
+    user_id: value.user_id,
+    scope: value.scope,
+    granted_at: typeof value.granted_at === "string" ? value.granted_at : new Date().toISOString(),
+    revoked_at: typeof value.revoked_at === "string" ? value.revoked_at : null,
+  };
+}
+
+function mockRiskCard(loan: LoanRequest): RiskCardData {
+  return loan.ai_risk_card ?? {
+    headline: "Merchant cash-flow profile",
+    summary: "A consented snapshot is available for this individual borrower request.",
+    strengths: ["Individual borrower request", "Fixed total repayment disclosed"],
+    watchout: "Review affordability and complete partner KYC before any lending decision.",
+  };
+}
+
+function formatDate(value: string): string {
+  return new Intl.DateTimeFormat("en-IN", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(value));
+}
+
+async function fetchCashflowRows(
+  client: SupabaseClient,
+  merchantId: string,
+): Promise<CashflowEntry[]> {
+  const since = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString();
+  const rows: CashflowEntry[] = [];
+  for (let offset = 0; ; offset += 1000) {
+    const { data, error } = await client
+      .from("cashflow_entries")
+      .select("id, user_id, amount, entry_type, counterparty_hash, category, occurred_at")
+      .eq("user_id", merchantId)
+      .gte("occurred_at", since)
+      .order("occurred_at", { ascending: true })
+      .range(offset, offset + 999);
+    if (error) throw error;
+    const page = (data ?? []) as CashflowEntry[];
+    rows.push(...page);
+    if (page.length < 1000) return rows;
+  }
+}
+
+function App() {
+  const [activeTab, setActiveTab] = useState<AppTab>("merchant");
+  const [language, setLanguage] = useState<Language>("en");
+  const [source, setSource] = useState<DataSource>("demo");
+  const [merchant, setMerchant] = useState<DemoUser>(DEMO_MERCHANT);
+  const [users, setUsers] = useState<DemoUser[]>(MOCK_USERS);
+  const [entries, setEntries] = useState<CashflowEntry[]>(MOCK_INITIAL_ENTRIES);
+  const [loans, setLoans] = useState<LoanRequest[]>(() => makeMockLoans());
+  const [consents, setConsents] = useState<ConsentRecord[]>(() => makeMockConsents());
+  const [metrics, setMetrics] = useState<MerchantMetrics | null>(MOCK_INITIAL_METRICS);
+  const [nudge, setNudge] = useState<NudgeState | null>(() =>
+    hasMomentOfNeed(MOCK_INITIAL_METRICS)
+      ? {
+          text: localNudge(MOCK_INITIAL_METRICS, "en"),
+          suggestedLoan: MOCK_INITIAL_METRICS.suggestedLoan,
+        }
+      : null,
+  );
+  const [repaymentMode, setRepaymentMode] = useState<"fixed" | "sales">("sales");
+  const [questions, setQuestions] = useState<Record<string, string>>({});
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<BusyAction>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const initialLoadStarted = useRef(false);
+
+  const activeConsent = useMemo(
+    () =>
+      consents.find(
+        (record) =>
+          record.user_id === merchant.id &&
+          record.scope === CONSENT_SCOPE &&
+          record.revoked_at === null,
+      ) ?? null,
+    [consents, merchant.id],
+  );
+  const consentHistory = useMemo(
+    () =>
+      consents
+        .filter((record) => record.user_id === merchant.id && record.scope === CONSENT_SCOPE)
+        .sort((left, right) => Date.parse(right.granted_at) - Date.parse(left.granted_at)),
+    [consents, merchant.id],
+  );
+  const borrowerById = useMemo(
+    () => new Map(users.map((user) => [user.id, user])),
+    [users],
+  );
+  const isBusy = busy !== null;
+
+  useEffect(() => {
+    if (initialLoadStarted.current) return;
+    initialLoadStarted.current = true;
+    void refreshDashboard();
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timeout = window.setTimeout(() => setToast(null), 4200);
+    return () => window.clearTimeout(timeout);
+  }, [toast]);
+
+  async function refreshDashboard(showToast = false): Promise<void> {
+    if (!supabase || !hasSupabaseConfig) {
+      setSource("demo");
+      if (showToast) setToast({ message: "Demo data refreshed.", kind: "success" });
+      return;
+    }
+
+    setBusy("refresh");
+    try {
+      const { data: merchantRow, error: merchantError } = await supabase
+        .from("users")
+        .select("id, role, name, upi_handle, trust_tier")
+        .eq("name", "Sharma Chai & Kirana")
+        .eq("role", "merchant")
+        .maybeSingle();
+      if (merchantError) throw merchantError;
+      if (!merchantRow) throw new Error("Demo merchant not found. Run the Supabase demo seed SQL.");
+
+      const liveMerchant: DemoUser = {
+        id: String(merchantRow.id),
+        role: "merchant",
+        name: String(merchantRow.name),
+        upi_handle: String(merchantRow.upi_handle),
+        trust_tier: Number(merchantRow.trust_tier) || 1,
+      };
+      const [consentResult, loanResult] = await Promise.all([
+        supabase
+          .from("dpdp_consents")
+          .select("id, user_id, scope, granted_at, revoked_at")
+          .eq("user_id", liveMerchant.id)
+          .eq("scope", CONSENT_SCOPE)
+          .order("granted_at", { ascending: false }),
+        supabase
+          .from("loan_requests")
+          .select("id, borrower_id, requested_amount, fee_amount, total_repayable, repayment_mode, tenure_days, risk_score, risk_tier, ai_risk_card, status, created_at")
+          .order("created_at", { ascending: false })
+          .limit(50),
+      ]);
+      if (consentResult.error) throw consentResult.error;
+      if (loanResult.error) throw loanResult.error;
+
+      const liveConsents = (consentResult.data ?? [])
+        .map(parseConsent)
+        .filter((record): record is ConsentRecord => record !== null);
+      const liveLoans = (loanResult.data ?? [])
+        .map(parseLoan)
+        .filter((loan): loan is LoanRequest => loan !== null);
+      const borrowerIds = Array.from(
+        new Set(liveLoans.map((loan) => loan.borrower_id)),
+      );
+      let liveUsers: DemoUser[] = [liveMerchant];
+      if (borrowerIds.length > 0) {
+        const { data: userRows, error: usersError } = await supabase
+          .from("users")
+          .select("id, role, name, upi_handle, trust_tier")
+          .in("id", borrowerIds);
+        if (usersError) throw usersError;
+        liveUsers = (userRows ?? []).map((row) => ({
+          id: String(row.id),
+          role: row.role === "lender" ? "lender" as const : "merchant" as const,
+          name: String(row.name),
+          upi_handle: String(row.upi_handle),
+          trust_tier: Number(row.trust_tier) || 1,
+        }));
+      }
+
+      setMerchant(liveMerchant);
+      setUsers(liveUsers);
+      setConsents(liveConsents);
+      setLoans(liveLoans);
+      setSource("live");
+
+      const consentIsActive = liveConsents.some((record) => record.revoked_at === null);
+      if (!consentIsActive) {
+        setEntries([]);
+        setMetrics(null);
+        setNudge(null);
+      } else {
+        const liveEntries = await fetchCashflowRows(supabase, liveMerchant.id);
+        const liveMetrics = calculateMerchantMetrics(liveEntries);
+        setEntries(liveEntries);
+        setMetrics(liveMetrics);
+        if (hasMomentOfNeed(liveMetrics)) {
+          const generatedNudge = await requestNudge(
+            liveMerchant.id,
+            liveMetrics,
+            language,
+          );
+          setNudge({
+            text: generatedNudge,
+            suggestedLoan: liveMetrics.suggestedLoan,
+          });
+        } else {
+          setNudge(null);
+        }
+      }
+      if (showToast) setToast({ message: "Live Supabase data refreshed.", kind: "success" });
+    } catch (error) {
+      console.error("Could not load live dashboard data.", error);
+      setSource("demo");
+      if (showToast) {
+        setToast({
+          message: "Could not refresh Supabase. Showing the local demo data.",
+          kind: "info",
+        });
+      }
+    } finally {
+      setBusy((current) => current === "refresh" ? null : current);
+    }
+  }
+
+  async function requestNudge(
+    merchantId: string,
+    currentMetrics: MerchantMetrics,
+    selectedLanguage: Language,
+  ): Promise<string> {
+    if (supabase && hasSupabaseConfig) {
+      try {
+        const { data, error } = await supabase.functions.invoke("paytm-setu-ai", {
+          body: {
+            mode: "nudge",
+            merchant_id: merchantId,
+            lang: selectedLanguage,
+          },
+        });
+        if (!error && isRecord(data) && typeof data.result === "string") {
+          return data.result;
+        }
+        if (error) console.warn("Nudge function unavailable; using local copy.", error);
+      } catch (error) {
+        console.warn("Nudge function request failed; using local copy.", error);
+      }
+    }
+    return localNudge(currentMetrics, selectedLanguage);
+  }
+
+  async function handleLanguageChange(nextLanguage: Language): Promise<void> {
+    setLanguage(nextLanguage);
+    if (!activeConsent || !metrics || !nudge) return;
+    const text = await requestNudge(merchant.id, metrics, nextLanguage);
+    setNudge({ text, suggestedLoan: metrics.suggestedLoan });
+  }
+
+  async function handleSimulateSlowWeek(): Promise<void> {
+    if (!activeConsent) {
+      setToast({ message: "Grant cash-flow consent before adding demo activity.", kind: "error" });
+      return;
+    }
+    setBusy("simulate");
+    try {
+      if (source === "live" && supabase) {
+        const hashes = await makeSeededPayerHashes();
+        const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+        const { error: updateError } = await supabase
+          .from("cashflow_entries")
+          .update({ amount: 50 })
+          .eq("user_id", merchant.id)
+          .eq("entry_type", "inflow")
+          .eq("category", "qr_sale")
+          .gte("occurred_at", cutoff)
+          .in("counterparty_hash", hashes.slice(0, 45));
+        if (updateError) throw updateError;
+
+        const demoRows = await Promise.all(
+          Array.from({ length: 7 }, async (_, dayOffset) => {
+            const occurredAt = new Date(Date.now() - dayOffset * 24 * 60 * 60 * 1000);
+            return {
+              id: await makeStableUuid(
+                `paytm-setu-slow-week:${merchant.id}:${occurredAt.toISOString().slice(0, 10)}`,
+              ),
+              user_id: merchant.id,
+              amount: 80 + dayOffset * 10,
+              entry_type: "inflow" as const,
+              counterparty_hash: hashes[dayOffset],
+              category: "qr_sale",
+              occurred_at: occurredAt.toISOString(),
+            };
+          }),
+        );
+        const { error: insertError } = await supabase
+          .from("cashflow_entries")
+          .upsert(demoRows, { onConflict: "id" });
+        if (insertError) throw insertError;
+        await refreshDashboard();
+      } else {
+        const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+        const updated = entries.map((entry) =>
+          entry.entry_type === "inflow" &&
+            entry.category === "qr_sale" &&
+            Date.parse(entry.occurred_at) >= cutoff
+            ? { ...entry, amount: 50 }
+            : entry,
+        );
+        const slowEntries = Array.from({ length: 7 }, (_, dayOffset) => ({
+          id: `mock-slow-week-${new Date(Date.now() - dayOffset * 86_400_000).toISOString().slice(0, 10)}`,
+          user_id: merchant.id,
+          amount: 80 + dayOffset * 10,
+          entry_type: "inflow" as const,
+          counterparty_hash: String(dayOffset + 1).padStart(64, "0"),
+          category: "qr_sale",
+          occurred_at: new Date(Date.now() - dayOffset * 86_400_000).toISOString(),
+        }));
+        const nextEntries = [
+          ...updated.filter((entry) => !entry.id.startsWith("mock-slow-week-")),
+          ...slowEntries,
+        ];
+        const nextMetrics = calculateMerchantMetrics(nextEntries);
+        setEntries(nextEntries);
+        setMetrics(nextMetrics);
+        setNudge({
+          text: localNudge(nextMetrics, language),
+          suggestedLoan: nextMetrics.suggestedLoan,
+        });
+      }
+      setToast({
+        message: "Slow-week QR activity added. Cash-flow detection was recalculated.",
+        kind: "success",
+      });
+    } catch (error) {
+      console.error("Slow-week demo failed.", error);
+      setToast({ message: "Could not simulate the slow week. Check Supabase policies and try again.", kind: "error" });
+    } finally {
+      setBusy((current) => current === "simulate" ? null : current);
+    }
+  }
+
+  async function handleRequestLoan(): Promise<void> {
+    if (!activeConsent || !metrics || metrics.suggestedLoan <= 0) {
+      setToast({ message: "An active consent and a positive suggested amount are required.", kind: "error" });
+      return;
+    }
+    setBusy("request");
+    try {
+      const principal = Math.max(1, Math.round(metrics.suggestedLoan));
+      const fee = Math.max(1, Math.round(principal * 0.07));
+      const riskTier = (metrics.cashflowDipPct ?? 0) < 15 ? "A" : "B";
+      const newLoan = {
+        borrower_id: merchant.id,
+        requested_amount: principal,
+        fee_amount: fee,
+        total_repayable: principal + fee,
+        repayment_mode: "sales_linked" as const,
+        tenure_days: 30,
+        risk_score: Math.min(99, Math.max(5, Math.round(metrics.cashflowDipPct ?? 20))),
+        risk_tier: riskTier as "A" | "B",
+        ai_risk_card: {
+          headline: "Suggested shortfall request",
+          summary: `Based on consented cash-flow metrics, this merchant requested ${formatRupees(principal)} with a fixed total repayment of ${formatRupees(principal + fee)}.`,
+          strengths: [
+            `${formatPercent(metrics.consistencyScore)} inflow-day consistency`,
+            `${metrics.uniquePayerCount} distinct hashed payers`,
+          ],
+          watchout: "Lender review and licensed NBFC-P2P partner KYC are still required.",
+        },
+        status: "open" as const,
+      };
+
+      if (source === "live" && supabase) {
+        const { data, error } = await supabase
+          .from("loan_requests")
+          .insert(newLoan)
+          .select("id, borrower_id, requested_amount, fee_amount, total_repayable, repayment_mode, tenure_days, risk_score, risk_tier, ai_risk_card, status, created_at")
+          .single();
+        if (error) throw error;
+        const saved = parseLoan(data);
+        if (!saved) throw new Error("Supabase returned an invalid loan request.");
+        setLoans((current) => [saved, ...current]);
+      } else {
+        const mockLoan: LoanRequest = {
+          ...newLoan,
+          id: crypto.randomUUID(),
+          created_at: new Date().toISOString(),
+        };
+        setLoans((current) => [mockLoan, ...current]);
+      }
+      setToast({ message: "Shortfall request added to the lender marketplace.", kind: "success" });
+      setActiveTab("lender");
+    } catch (error) {
+      console.error("Could not create the loan request.", error);
+      setToast({ message: "Could not create the request. Check the Supabase insert policy.", kind: "error" });
+    } finally {
+      setBusy((current) => current === "request" ? null : current);
+    }
+  }
+
+  async function handleLoanStatus(loan: LoanRequest, nextStatus: LoanStatus): Promise<void> {
+    setBusy(`loan-${loan.id}`);
+    try {
+      if (source === "live" && supabase) {
+        const { data, error } = await supabase
+          .from("loan_requests")
+          .update({ status: nextStatus })
+          .eq("id", loan.id)
+          .eq("status", loan.status)
+          .select("id")
+          .maybeSingle();
+        if (error) throw error;
+        if (!data) throw new Error("Loan status changed before this update was applied.");
+      }
+      setLoans((current) =>
+        current.map((item) =>
+          item.id === loan.id ? { ...item, status: nextStatus } : item,
+        ),
+      );
+      setToast({
+        message: `Loan status updated to ${nextStatus}.`,
+        kind: "success",
+      });
+    } catch (error) {
+      console.error("Could not update loan status.", error);
+      setToast({ message: "Loan status update failed. Please retry.", kind: "error" });
+    } finally {
+      setBusy((current) => current === `loan-${loan.id}` ? null : current);
+    }
+  }
+
+  async function handleConsentToggle(): Promise<void> {
+    setBusy("consent");
+    const timestamp = new Date().toISOString();
+    try {
+      if (activeConsent) {
+        if (source === "live" && supabase) {
+          const { data, error } = await supabase
+            .from("dpdp_consents")
+            .update({ revoked_at: timestamp })
+            .eq("user_id", merchant.id)
+            .eq("scope", CONSENT_SCOPE)
+            .is("revoked_at", null)
+            .select("id");
+          if (error) throw error;
+          if (!data || data.length === 0) {
+            throw new Error("No active consent was found to revoke.");
+          }
+        }
+        setConsents((current) =>
+          current.map((record) =>
+            record.user_id === merchant.id &&
+              record.scope === CONSENT_SCOPE &&
+              record.revoked_at === null
+              ? { ...record, revoked_at: timestamp }
+              : record,
+          ),
+        );
+        setEntries([]);
+        setMetrics(null);
+        setNudge(null);
+        setToast({
+          message: "Consent revoked. No new cash-flow data will be read for loan offers.",
+          kind: "success",
+        });
+      } else {
+        if (source === "live" && supabase) {
+          const { data, error } = await supabase
+            .from("dpdp_consents")
+            .insert({
+              user_id: merchant.id,
+              scope: CONSENT_SCOPE,
+              granted_at: timestamp,
+              revoked_at: null,
+            })
+            .select("id, user_id, scope, granted_at, revoked_at")
+            .single();
+          if (error) throw error;
+          const saved = parseConsent(data);
+          if (!saved) throw new Error("Supabase returned an invalid consent record.");
+          setConsents((current) => [saved, ...current]);
+        } else {
+          setConsents((current) => [
+            {
+              id: crypto.randomUUID(),
+              user_id: merchant.id,
+              scope: CONSENT_SCOPE,
+              granted_at: timestamp,
+              revoked_at: null,
+            },
+            ...current,
+          ]);
+        }
+        setToast({ message: "Consent granted. Refreshing consented cash-flow metrics.", kind: "success" });
+        if (source === "live") {
+          await refreshDashboard();
+        } else {
+          const mockEntries = makeMockEntries();
+          setEntries(mockEntries);
+          const mockMetrics = calculateMerchantMetrics(mockEntries);
+          setMetrics(mockMetrics);
+          setNudge(
+            hasMomentOfNeed(mockMetrics)
+              ? { text: localNudge(mockMetrics, language), suggestedLoan: mockMetrics.suggestedLoan }
+              : null,
+          );
+        }
+      }
+    } catch (error) {
+      console.error("Could not update DPDP consent.", error);
+      setToast({ message: "Consent update failed. Please try again.", kind: "error" });
+    } finally {
+      setBusy((current) => current === "consent" ? null : current);
+    }
+  }
+
+  async function handleQuestion(
+    loan: LoanRequest,
+    question: string,
+  ): Promise<void> {
+    const borrower = borrowerById.get(loan.borrower_id);
+    if (!borrower || borrower.id !== merchant.id || !activeConsent || !metrics) {
+      setAnswers((current) => ({
+        ...current,
+        [loan.id]: "Consented cash-flow metrics are not available for this borrower.",
+      }));
+      return;
+    }
+    setBusy(`qa-${loan.id}`);
+    try {
+      let answer: string | null = null;
+      if (source === "live" && supabase) {
+        try {
+          const { data, error } = await supabase.functions.invoke("paytm-setu-ai", {
+            body: {
+              mode: "qa",
+              loan_id: loan.id,
+              question,
+              lang: language,
+            },
+          });
+          if (!error && isRecord(data) && typeof data.result === "string") {
+            answer = data.result;
+          } else if (error) {
+            console.warn("Q&A function unavailable; using grounded local response.", error);
+          }
+        } catch (error) {
+          console.warn("Q&A request failed; using grounded local response.", error);
+        }
+      }
+      if (!answer) answer = localAnswer(question, metrics, loan);
+      setAnswers((current) => ({ ...current, [loan.id]: answer! }));
+    } catch (error) {
+      console.error("Lender Q&A failed.", error);
+      setToast({ message: "Could not answer that question.", kind: "error" });
+    } finally {
+      setBusy((current) => current === `qa-${loan.id}` ? null : current);
+    }
+  }
+
+  async function speakSummary(text: string): Promise<void> {
+    if (!text.trim()) return;
+    let spokenText = text;
+    if (source === "live" && supabase) {
+      try {
+        const { data, error } = await supabase.functions.invoke("paytm-setu-ai", {
+          body: { mode: "tts", text, lang: language },
+        });
+        if (!error && isRecord(data) && typeof data.result === "string") {
+          spokenText = data.result;
+        } else if (error) {
+          console.warn("TTS function unavailable; reading the summary directly.", error);
+        }
+      } catch (error) {
+        console.warn("TTS request failed; reading the summary directly.", error);
+      }
+    }
+    if (!("speechSynthesis" in window)) {
+      setToast({ message: "Speech playback is not supported in this browser.", kind: "error" });
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(spokenText);
+    utterance.lang = LANGUAGES.find((item) => item.id === language)?.speech ?? "en-IN";
+    window.speechSynthesis.speak(utterance);
+  }
+
+  function localAnswer(question: string, currentMetrics: MerchantMetrics, loan: LoanRequest): string {
+    const lower = question.toLowerCase();
+    if (/return|yield|profit/.test(lower)) {
+      return `The current 30-day net cashflow is ${formatRupees(currentMetrics.netSurplus)} and the requested fixed total is ${formatRupees(loan.total_repayable)}. Returns are not guaranteed.`;
+    }
+    if (/why|tier/.test(lower)) {
+      return `This request is Tier ${loan.risk_tier} with a recorded risk score of ${Number(loan.risk_score).toFixed(0)}. The merchant has ${formatPercent(currentMetrics.consistencyScore)} inflow-day consistency and ${currentMetrics.uniquePayerCount} distinct hashed payers; this is a discovery summary, not a lending approval.`;
+    }
+    const drop = lower.match(/(\d+(?:\.\d+)?)\s*%/);
+    if (drop && /drop|fall|slow|decreas/.test(lower)) {
+      const percent = Number(drop[1]);
+      const nextDaily = Math.max(
+        0,
+        currentMetrics.currentDailyAvg * (1 - percent / 100),
+      );
+      return `A ${percent}% drop from the current daily QR average of ${formatRupees(currentMetrics.currentDailyAvg)} gives ${formatRupees(nextDaily)} per day (${formatRupees(currentMetrics.currentDailyAvg)} × ${1 - percent / 100}). The fixed total repayment remains ${formatRupees(loan.total_repayable)}.`;
+    }
+    const estimatedDays =
+      currentMetrics.currentDailyAvg > 0
+        ? Math.ceil(Number(loan.total_repayable) / (currentMetrics.currentDailyAvg * 0.1))
+        : null;
+    if (/how long|repay|10%|tier/.test(lower)) {
+      return `The request has a fixed total repayment of ${formatRupees(loan.total_repayable)}. At 10% of the current daily QR average (${formatRupees(currentMetrics.currentDailyAvg)}), a simple estimate is ${estimatedDays ?? "not available"} days; actual timing depends on sales and is not guaranteed.`;
+    }
+    return `The 30-day daily QR average is ${formatRupees(currentMetrics.baselineDailyAvg)}, the current 7-day average is ${formatRupees(currentMetrics.currentDailyAvg)}, and the fixed total repayment is ${formatRupees(loan.total_repayable)}. A lender must review the full request and partner checks.`;
+  }
+
+  const activeLanguage = LANGUAGES.find((item) => item.id === language) ?? LANGUAGES[0];
+
+  return (
+    <div className="min-h-screen bg-slate text-slate-800">
+      <header className="topbar">
+        <div className="topbar-inner">
+          <a className="brand-lockup" href="#" onClick={(event) => event.preventDefault()}>
+            <div className="brand-mark" aria-hidden="true">
+              <span className="brand-mark-cyan" />
+              <span className="brand-mark-blue" />
+            </div>
+            <span className="brand-title">PAYTM <b>SETU</b></span>
+          </a>
+          <div className="hidden min-w-0 flex-1 border-l border-white/15 pl-5 md:block">
+            <p className="truncate text-sm font-semibold text-white/95">
+              AI-Powered P2P Merchant Credit Discovery &amp; Matching
+            </p>
+            <span className="mt-1 inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-[0.12em] text-cyan-100">
+              <ShieldCheck size={12} /> PS 3 — NBFC-P2P Discovery Layer
+            </span>
+          </div>
+          <div className="ml-auto flex items-center gap-2 sm:gap-3">
+            <span className={`connection-pill ${source === "live" ? "connection-live" : ""}`}>
+              <span className="connection-dot" />
+              {source === "live" ? "Supabase live" : "Demo mode"}
+            </span>
+            <label className="language-select">
+              <span className="sr-only">Choose language</span>
+              <select
+                value={language}
+                onChange={(event) => void handleLanguageChange(event.target.value as Language)}
+                aria-label="Choose voice language"
+              >
+                {LANGUAGES.map((item) => (
+                  <option value={item.id} key={item.id}>{item.label}</option>
+                ))}
+              </select>
+              <ChevronDown size={14} />
+            </label>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-[1440px] px-4 pb-14 pt-6 sm:px-7 lg:px-10">
+        <div className="mobile-project-title md:hidden">
+          <p>AI-Powered P2P Merchant Credit Discovery &amp; Matching</p>
+          <span>PS 3 — NBFC-P2P Discovery Layer</span>
+        </div>
+        <section className="page-intro">
+          <div>
+            <p className="eyebrow"><span className="eyebrow-line" /> CREDIT, AT THE RIGHT MOMENT</p>
+            <h1>Good morning, <span>{merchant.name.split(" ")[0]}.</span></h1>
+            <p className="intro-copy">
+              Consented cash-flow insights, clear risk summaries, and direct borrower matching.
+            </p>
+          </div>
+          <button
+            className="button button-outline refresh-button"
+            onClick={() => void refreshDashboard(true)}
+            disabled={isBusy}
+          >
+            <RefreshCw size={15} className={busy === "refresh" ? "animate-spin" : ""} />
+            Refresh data
+          </button>
+        </section>
+
+        <nav className="tab-bar" aria-label="Main views">
+          <TabButton
+            active={activeTab === "merchant"}
+            icon={<Store size={17} />}
+            onClick={() => setActiveTab("merchant")}
+          >
+            Merchant View
+          </TabButton>
+          <TabButton
+            active={activeTab === "lender"}
+            icon={<Landmark size={17} />}
+            onClick={() => setActiveTab("lender")}
+          >
+            Lender View{" "}
+            <span className="tab-count">{loans.length}</span>
+          </TabButton>
+          <TabButton
+            active={activeTab === "consent"}
+            icon={<ShieldCheck size={17} />}
+            onClick={() => setActiveTab("consent")}
+          >
+            DPDP Consent Center
+          </TabButton>
+        </nav>
+
+        {activeTab === "merchant" && (
+          <MerchantView
+            merchant={merchant}
+            metrics={metrics}
+            nudge={nudge}
+            activeConsent={Boolean(activeConsent)}
+            source={source}
+            repaymentMode={repaymentMode}
+            busy={busy}
+            languageLabel={activeLanguage.label}
+            onSimulate={() => void handleSimulateSlowWeek()}
+            onRequestLoan={() => void handleRequestLoan()}
+            onRepaymentMode={setRepaymentMode}
+            onSpeak={speakSummary}
+            onConsent={() => setActiveTab("consent")}
+          />
+        )}
+        {activeTab === "lender" && (
+          <LenderView
+            loans={loans}
+            borrowerById={borrowerById}
+            metrics={metrics}
+            merchantId={merchant.id}
+            activeConsent={Boolean(activeConsent)}
+            busy={busy}
+            questions={questions}
+            answers={answers}
+            onQuestionChange={(loanId, value) =>
+              setQuestions((current) => ({ ...current, [loanId]: value }))
+            }
+            onAsk={(loan, question) => void handleQuestion(loan, question)}
+            onStatus={(loan, status) => void handleLoanStatus(loan, status)}
+            onSpeak={speakSummary}
+          />
+        )}
+        {activeTab === "consent" && (
+          <ConsentView
+            merchant={merchant}
+            consents={consentHistory}
+            active={Boolean(activeConsent)}
+            busy={busy === "consent"}
+            onToggle={() => void handleConsentToggle()}
+          />
+        )}
+      </main>
+
+      <footer className="app-footer">
+        <div className="mx-auto flex max-w-[1440px] flex-col justify-between gap-2 px-4 sm:flex-row sm:px-7 lg:px-10">
+          <span>Paytm Setu <span className="footer-dot">·</span> Consent-first credit discovery</span>
+          <span>Individual selection only <span className="footer-dot">·</span> No guaranteed returns</span>
+        </div>
+      </footer>
+
+      {toast && (
+        <div className={`toast toast-${toast.kind}`} role="status">
+          {toast.kind === "error" ? <CircleAlert size={18} /> : <CheckCircle2 size={18} />}
+          <span>{toast.message}</span>
+          <button aria-label="Dismiss notification" onClick={() => setToast(null)}>
+            <X size={15} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TabButton({
+  active,
+  children,
+  icon,
+  onClick,
+}: {
+  active: boolean;
+  children: ReactNode;
+  icon: ReactNode;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      className={`tab-button ${active ? "tab-button-active" : ""}`}
+      onClick={onClick}
+      role="tab"
+      aria-selected={active}
+    >
+      {icon}
+      <span>{children}</span>
+    </button>
+  );
+}
+
+function MetricCard({
+  label,
+  value,
+  helper,
+  icon,
+  tone = "blue",
+  trend,
+}: {
+  label: string;
+  value: string;
+  helper: string;
+  icon: ReactNode;
+  tone?: "blue" | "green" | "amber" | "cyan";
+  trend?: "up" | "down";
+}) {
+  return (
+    <article className="metric-card">
+      <div className="metric-card-head">
+        <span className={`metric-icon metric-icon-${tone}`}>{icon}</span>
+        {trend && (
+          <span className={`metric-trend ${trend === "down" ? "metric-trend-down" : ""}`}>
+            {trend === "down" ? <ArrowDownRight size={13} /> : <ArrowUpRight size={13} />}
+          </span>
+        )}
+      </div>
+      <p className="metric-label">{label}</p>
+      <p className="metric-value">{value}</p>
+      <p className="metric-helper">{helper}</p>
+    </article>
+  );
+}
+
+function MerchantView({
+  merchant,
+  metrics,
+  nudge,
+  activeConsent,
+  source,
+  repaymentMode,
+  busy,
+  languageLabel,
+  onSimulate,
+  onRequestLoan,
+  onRepaymentMode,
+  onSpeak,
+  onConsent,
+}: {
+  merchant: DemoUser;
+  metrics: MerchantMetrics | null;
+  nudge: NudgeState | null;
+  activeConsent: boolean;
+  source: DataSource;
+  repaymentMode: "fixed" | "sales";
+  busy: BusyAction;
+  languageLabel: string;
+  onSimulate: () => void;
+  onRequestLoan: () => void;
+  onRepaymentMode: (mode: "fixed" | "sales") => void;
+  onSpeak: (text: string) => Promise<void>;
+  onConsent: () => void;
+}) {
+  const values = metrics
+    ? [
+        {
+          label: "30-Day Daily Avg",
+          value: formatRupees(metrics.baselineDailyAvg),
+          helper: "QR inflows · daily",
+          icon: <Activity size={17} />,
+          tone: "blue" as const,
+        },
+        {
+          label: "7-Day Daily Avg",
+          value: formatRupees(metrics.currentDailyAvg),
+          helper: metrics.cashflowDipPct === null
+            ? "Recent QR inflow activity"
+            : `${metrics.cashflowDipPct >= 0 ? "↓" : "↑"} ${Math.abs(metrics.cashflowDipPct).toFixed(1)}% vs baseline`,
+          icon: <TrendingDown size={17} />,
+          tone: metrics.cashflowDipPct !== null && metrics.cashflowDipPct >= 15
+            ? "amber" as const
+            : "cyan" as const,
+          trend: metrics.cashflowDipPct !== null && metrics.cashflowDipPct >= 15
+            ? "down" as const
+            : undefined,
+        },
+        {
+          label: "Consistency Score",
+          value: formatPercent(metrics.consistencyScore),
+          helper: "Inflow days · last 30",
+          icon: <CheckCircle2 size={17} />,
+          tone: "green" as const,
+        },
+        {
+          label: "Unique-Payer Ratio",
+          value: formatPercent(metrics.uniquePayerRatio),
+          helper: `${metrics.uniquePayerCount} distinct hashed payers`,
+          icon: <Users size={17} />,
+          tone: "cyan" as const,
+        },
+        {
+          label: "Net Surplus",
+          value: formatRupees(metrics.netSurplus),
+          helper: "Inflows less outflows · 30d",
+          icon: <Wallet size={17} />,
+          tone: "blue" as const,
+        },
+        {
+          label: "Safe Loan Cap",
+          value: formatRupees(metrics.safeLoanCap),
+          helper: "Conservative · 40% of surplus",
+          icon: <ShieldCheck size={17} />,
+          tone: "green" as const,
+        },
+      ]
+    : [];
+  const nudgeText = nudge?.text ?? "";
+
+  return (
+    <div className="view-stack">
+      <section className="merchant-identity panel">
+        <div className="identity-avatar"><Store size={22} /></div>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2>{merchant.name}</h2>
+            <span className="verified-badge"><BadgeCheck size={13} /> Verified merchant</span>
+            <span className="tier-badge">Trust Tier {merchant.trust_tier}</span>
+          </div>
+          <p>Mumbai, Maharashtra <span className="identity-divider">·</span> QR cash-flow insights</p>
+        </div>
+        <div className={`consent-chip ${activeConsent ? "consent-chip-active" : "consent-chip-revoked"}`}>
+          {activeConsent ? <ShieldCheck size={14} /> : <LockKeyhole size={14} />}
+          {activeConsent ? "Consent active" : "Data access paused"}
+        </div>
+      </section>
+
+      <section className="metric-grid" aria-label="Merchant cash-flow metrics">
+        {activeConsent && metrics
+          ? values.map((metric) => <MetricCard key={metric.label} {...metric} />)
+          : <div className="metrics-locked">
+              <LockKeyhole size={20} />
+              <div>
+                <b>Cash-flow metrics are paused</b>
+                <span>Grant DPDP consent to read new data and calculate offers.</span>
+              </div>
+              <button className="button button-primary button-small" onClick={onConsent}>Review consent</button>
+            </div>}
+      </section>
+
+      <div className="merchant-main-grid">
+        <section className={`nudge-card ${nudge ? "" : "nudge-card-idle"}`}>
+          <div className="nudge-orb"><BellRing size={19} /></div>
+          <div className="nudge-content">
+            <div className="nudge-overline">
+              <span>{nudge ? "MOMENT OF NEED" : "PROACTIVE MONITOR"}</span>
+              {nudge && <span className="nudge-live"><i /> Live signal</span>}
+            </div>
+            <h2>{nudge ? "A cash-flow moment worth a closer look" : "You’re all caught up"}</h2>
+            <p>
+              {!activeConsent
+                ? "Consent is currently paused. No new cash-flow data is being read."
+                : nudge
+                  ? nudge.text
+                  : "No 15% cash-flow dip or near-term recurring supplier bill was detected in the latest window."}
+            </p>
+            {nudge && (
+              <div className="nudge-actions">
+                <button
+                  className="button button-navy"
+                  onClick={onRequestLoan}
+                  disabled={!activeConsent || nudge.suggestedLoan <= 0 || busy !== null}
+                >
+                  {busy === "request" ? <RefreshCw className="animate-spin" size={15} /> : <ArrowRight size={15} />}
+                  Request suggested shortfall
+                </button>
+                <button className="listen-button listen-light" onClick={() => void onSpeak(nudgeText)}>
+                  <Headphones size={15} /> Listen · {languageLabel}
+                </button>
+              </div>
+            )}
+          </div>
+          <span className="nudge-watermark"><Sparkles size={72} /></span>
+        </section>
+
+        <section className="demo-control panel">
+          <div className="demo-control-icon"><Zap size={19} /></div>
+          <div>
+            <span className="section-kicker">LIVE DEMO</span>
+            <h3>Show the slow-day shield</h3>
+            <p>Apply a synthetic low-sales week to demo QR entries and recalculate signals.</p>
+          </div>
+          <button
+            className="button button-outline demo-button"
+            onClick={onSimulate}
+            disabled={!activeConsent || busy !== null}
+          >
+            {busy === "simulate" ? <RefreshCw size={15} className="animate-spin" /> : <Activity size={15} />}
+            Simulate Slow Week
+          </button>
+          {source === "demo" && (
+            <span className="demo-local-note"><Info size={12} /> Local demo data only</span>
+          )}
+        </section>
+      </div>
+
+      <section className="panel repayment-panel">
+        <div className="section-heading repayment-heading">
+          <div>
+            <span className="section-kicker">SLOW-DAY SHIELD</span>
+            <h2>One fixed total. A pace that flexes with sales.</h2>
+            <p>Principal {formatRupees(1000)} + agreed fee {formatRupees(100)} = <b>{formatRupees(1100)} total repayment</b>.</p>
+          </div>
+          <div className="repayment-toggle" role="tablist" aria-label="Repayment comparison">
+            <button
+              className={repaymentMode === "fixed" ? "repayment-toggle-active" : ""}
+              onClick={() => onRepaymentMode("fixed")}
+              role="tab"
+              aria-selected={repaymentMode === "fixed"}
+            >
+              Fixed Daily EMI
+            </button>
+            <button
+              className={repaymentMode === "sales" ? "repayment-toggle-active" : ""}
+              onClick={() => onRepaymentMode("sales")}
+              role="tab"
+              aria-selected={repaymentMode === "sales"}
+            >
+              Sales-linked · 10%
+            </button>
+          </div>
+        </div>
+
+        <div className={`repayment-explainer ${repaymentMode === "sales" ? "repayment-sales" : "repayment-fixed"}`}>
+          {repaymentMode === "sales" ? <ShieldCheck size={17} /> : <CircleAlert size={17} />}
+          <span>
+            {repaymentMode === "sales"
+              ? <><b>Fixed debt obligation — NOT profit-sharing.</b> Daily deduction is the smaller of 10% of QR sales or the remaining balance. Zero bounce fees; never over-deducts.</>
+              : <><b>Fixed EMI comparison.</b> A rigid daily amount is due even on a slow-sales day; a missed amount may create bounce-fee risk.</>}
+          </span>
+        </div>
+
+        <RepaymentTable mode={repaymentMode} />
+        <div className="repayment-bottom">
+          <div className="repayment-total">
+            <span>Fixed total due</span>
+            <b>{formatRupees(1100)}</b>
+          </div>
+          <div className="repayment-note"><LockKeyhole size={14} /> No profit share <i /> No over-deduction <i /> No bounce fees on sales-linked mode</div>
+          <button
+            className="listen-button"
+            onClick={() => void onSpeak("A one thousand rupee principal and one hundred rupee agreed fee make a fixed total repayment of eleven hundred rupees. Sales-linked repayment is ten percent of daily QR sales and never more than the remaining balance.")}
+          >
+            <Headphones size={15} /> Listen
+          </button>
+        </div>
+      </section>
+
+      <div className="compliance-strip">
+        <ShieldCheck size={17} />
+        <span>Discovery only. KYC, exposure checks and T+1 escrow settlement are handled by a licensed NBFC-P2P partner.</span>
+        <span className="compliance-divider" />
+        <b>No pooled funds</b>
+        <span className="compliance-divider" />
+        <b>No guaranteed returns</b>
+      </div>
+    </div>
+  );
+}
+
+function RepaymentTable({ mode }: { mode: "fixed" | "sales" }) {
+  const scenarios = [
+    { day: "Slow / rainy day", sales: 300, flexible: 30, fixed: 110, remainingFlexible: 1070, remainingFixed: 990, note: "Zero bounce fee" },
+    { day: "Strong sales day", sales: 10_000, flexible: 1000, fixed: 110, remainingFlexible: 100, remainingFixed: 880, note: "₹100 left · Day 2" },
+    { day: "Huge sales day", sales: 11_000, salesDisplay: "₹11,000+", flexible: 1100, fixed: 110, remainingFlexible: 0, remainingFixed: 770, note: "Closes early · no over-deduction" },
+  ];
+
+  return (
+    <div className="table-scroll">
+      <table className="repayment-table">
+        <thead>
+          <tr>
+            <th>Day type</th>
+            <th>Daily QR sales</th>
+            <th>{mode === "sales" ? "10% sales-linked" : "Fixed EMI"}</th>
+            <th>Balance after payment</th>
+            <th>Outcome</th>
+          </tr>
+        </thead>
+        <tbody>
+          {scenarios.map((scenario) => {
+            const deduction = mode === "sales" ? scenario.flexible : scenario.fixed;
+            const remaining = mode === "sales"
+              ? scenario.remainingFlexible
+              : scenario.remainingFixed;
+            return (
+              <tr key={scenario.day}>
+                <td><span className={`scenario-dot scenario-${mode}`} />{scenario.day}</td>
+                <td>{scenario.salesDisplay ?? formatRupees(scenario.sales)}</td>
+                <td className={mode === "sales" ? "table-green" : ""}>{formatRupees(deduction)}</td>
+                <td>{formatRupees(remaining)}</td>
+                <td><span className={`table-outcome ${mode === "sales" ? "outcome-good" : "outcome-caution"}`}>{mode === "sales" ? scenario.note : "Rigid amount due"}</span></td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function LenderView({
+  loans,
+  borrowerById,
+  metrics,
+  merchantId,
+  activeConsent,
+  busy,
+  questions,
+  answers,
+  onQuestionChange,
+  onAsk,
+  onStatus,
+  onSpeak,
+}: {
+  loans: LoanRequest[];
+  borrowerById: Map<string, DemoUser>;
+  metrics: MerchantMetrics | null;
+  merchantId: string;
+  activeConsent: boolean;
+  busy: BusyAction;
+  questions: Record<string, string>;
+  answers: Record<string, string>;
+  onQuestionChange: (loanId: string, value: string) => void;
+  onAsk: (loan: LoanRequest, question: string) => void;
+  onStatus: (loan: LoanRequest, status: LoanStatus) => void;
+  onSpeak: (text: string) => Promise<void>;
+}) {
+  return (
+    <div className="view-stack">
+      <section className="lender-hero">
+        <div className="lender-hero-icon"><Landmark size={23} /></div>
+        <div className="flex-1">
+          <span className="section-kicker">INDIVIDUAL P2P DISCOVERY</span>
+          <h2>Meet the borrowers behind the opportunity.</h2>
+          <p>Review aggregated risk cards and choose individual requests. Raw transaction rows and customer identifiers are never shown.</p>
+        </div>
+        <div className="lender-stat"><b>{loans.length}</b><span>requests to review</span></div>
+      </section>
+
+      <div className="lender-compliance">
+        <ShieldCheck size={18} />
+        <p><b>Individual borrower selection only.</b> No pooled funds, no guaranteed returns. KYC &amp; T+1 escrow run via licensed NBFC-P2P partner.</p>
+        <span>PARTNER ROUTE</span>
+      </div>
+
+      <section className="loan-card-grid">
+        {loans.map((loan) => {
+          const borrower = borrowerById.get(loan.borrower_id);
+          const isPrimary = borrower?.id === merchantId;
+          const card = mockRiskCard(loan);
+          const nextStatus = STATUS_FLOW[loan.status];
+          const canAsk = isPrimary && activeConsent && metrics !== null;
+          const question = questions[loan.id] ?? "";
+          const loadingQuestion = busy === `qa-${loan.id}`;
+          const loadingStatus = busy === `loan-${loan.id}`;
+          const fixedTotal = Number(loan.total_repayable);
+
+          return (
+            <article className="loan-card" key={loan.id}>
+              <div className="loan-card-top">
+                <div className="borrower-avatar">{borrower?.name.slice(0, 1) ?? "M"}</div>
+                <div className="min-w-0 flex-1">
+                  <p className="loan-borrower-name">{borrower?.name ?? "Verified merchant"}</p>
+                  <p className="loan-borrower-caption">
+                    <BadgeCheck size={12} /> Tier {borrower?.trust_tier ?? "—"} merchant
+                  </p>
+                </div>
+                <RiskTier tier={loan.risk_tier} />
+              </div>
+
+              <div className="risk-card-body">
+                <div className="risk-headline-row">
+                  <h3>{card.headline}</h3>
+                  <span className="risk-score">Risk {Number(loan.risk_score).toFixed(0)}</span>
+                </div>
+                <p className="risk-summary">{card.summary}</p>
+                <ul className="risk-strengths">
+                  {card.strengths.map((strength) => (
+                    <li key={strength}><Check size={13} />{strength}</li>
+                  ))}
+                </ul>
+                <div className="risk-watchout"><Info size={14} /><span>{card.watchout}</span></div>
+              </div>
+
+              <div className="loan-metrics-row">
+                <div>
+                  <span>Consistency</span>
+                  <b>{isPrimary && metrics && activeConsent ? formatPercent(metrics.consistencyScore) : "Not shared"}</b>
+                </div>
+                <div>
+                  <span>Unique payers</span>
+                  <b>{isPrimary && metrics && activeConsent ? metrics.uniquePayerCount : "Not shared"}</b>
+                </div>
+                <div>
+                  <span>Fixed total repayable</span>
+                  <b>{formatRupees(fixedTotal)}</b>
+                </div>
+              </div>
+
+              <div className="loan-amount-line">
+                <div><span>Request</span><b>{formatRupees(loan.requested_amount)}</b></div>
+                <div><span>Agreed fee</span><b>{formatRupees(loan.fee_amount)}</b></div>
+                <div><span>Tenure</span><b>{loan.tenure_days ? `${loan.tenure_days} days` : "Flexible"}</b></div>
+              </div>
+
+              <div className="loan-status-row">
+                <StatusBadge status={loan.status} />
+                {loan.status === "open" ? (
+                  <button
+                    className="button button-primary button-small"
+                    onClick={() => onStatus(loan, "matched")}
+                    disabled={loadingStatus}
+                  >
+                    {loadingStatus ? <RefreshCw size={14} className="animate-spin" /> : <Handshake size={14} />}
+                    Pledge to This Borrower
+                  </button>
+                ) : nextStatus ? (
+                  <button
+                    className="button button-outline button-small"
+                    onClick={() => onStatus(loan, nextStatus)}
+                    disabled={loadingStatus}
+                  >
+                    {loadingStatus ? <RefreshCw size={14} className="animate-spin" /> : <ArrowRight size={14} />}
+                    Advance to {nextStatus}
+                  </button>
+                ) : loan.status === "repaying" ? (
+                  <div className="loan-terminal-actions">
+                    <button className="button button-outline button-small" onClick={() => onStatus(loan, "repaid")}>Mark repaid</button>
+                    <button className="button button-danger button-small" onClick={() => onStatus(loan, "overdue")}>Mark overdue</button>
+                  </div>
+                ) : (
+                  <span className="terminal-label"><CheckCircle2 size={14} /> Lifecycle complete</span>
+                )}
+              </div>
+
+              <div className="qa-section">
+                <div className="qa-title"><MessageCircle size={15} /><b>Ask a what-if</b><span>Grounded in consented metrics</span></div>
+                <div className="question-chips">
+                  {QUESTION_STARTERS.map((starter) => (
+                    <button
+                      type="button"
+                      key={starter}
+                      onClick={() => onQuestionChange(loan.id, starter)}
+                    >
+                      {starter}
+                    </button>
+                  ))}
+                </div>
+                <form
+                  className="qa-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (question.trim()) onAsk(loan, question.trim());
+                  }}
+                >
+                  <input
+                    value={question}
+                    onChange={(event) => onQuestionChange(loan.id, event.target.value)}
+                    placeholder="Ask about a sales drop, repayment, or risk…"
+                    aria-label={`Ask a question about ${borrower?.name ?? "the borrower"}`}
+                  />
+                  <button
+                    className="qa-submit"
+                    type="submit"
+                    disabled={!question.trim() || loadingQuestion || !canAsk}
+                    title={!canAsk ? "Consent-based metrics are not available for this borrower." : "Ask question"}
+                  >
+                    {loadingQuestion ? <RefreshCw size={15} className="animate-spin" /> : <ArrowRight size={16} />}
+                  </button>
+                </form>
+                {answers[loan.id] && (
+                  <div className="qa-answer">
+                    <Sparkles size={14} />
+                    <p>{answers[loan.id]}</p>
+                    <button aria-label="Listen to answer" onClick={() => void onSpeak(answers[loan.id])}>
+                      <Headphones size={14} />
+                    </button>
+                  </div>
+                )}
+                {!canAsk && (
+                  <p className="qa-consent-note"><LockKeyhole size={12} /> Only consented merchant metrics can be used for Q&amp;A.</p>
+                )}
+              </div>
+
+              <div className="risk-card-listen">
+                <button
+                  className="listen-button"
+                  onClick={() => void onSpeak(`${card.headline}. ${card.summary} Strengths: ${card.strengths.join(". ")} Watchout: ${card.watchout}`)}
+                >
+                  <Headphones size={14} /> Listen to risk card
+                </button>
+                <span><Clock3 size={12} /> Added {formatDate(loan.created_at)}</span>
+              </div>
+            </article>
+          );
+        })}
+      </section>
+    </div>
+  );
+}
+
+function RiskTier({ tier }: { tier: "A" | "B" | "C" }) {
+  return <span className={`risk-tier risk-tier-${tier.toLowerCase()}`}>Tier {tier}</span>;
+}
+
+function StatusBadge({ status }: { status: LoanStatus }) {
+  return (
+    <span className={`status-badge status-${status}`}>
+      <i /> {status}
+    </span>
+  );
+}
+
+function ConsentView({
+  merchant,
+  consents,
+  active,
+  busy,
+  onToggle,
+}: {
+  merchant: DemoUser;
+  consents: ConsentRecord[];
+  active: boolean;
+  busy: boolean;
+  onToggle: () => void;
+}) {
+  const auditEvents = consents
+    .flatMap((record) => [
+      {
+        id: `${record.id}:grant`,
+        action: "Consent granted",
+        timestamp: record.granted_at,
+        revoked: false,
+        scope: record.scope,
+      },
+      ...(record.revoked_at
+        ? [{
+            id: `${record.id}:revoke`,
+            action: "Consent revoked",
+            timestamp: record.revoked_at,
+            revoked: true,
+            scope: record.scope,
+          }]
+        : []),
+    ])
+    .sort((left, right) => Date.parse(right.timestamp) - Date.parse(left.timestamp));
+
+  return (
+    <div className="view-stack">
+      <section className="consent-hero">
+        <div className="consent-hero-icon"><ShieldCheck size={24} /></div>
+        <div className="flex-1">
+          <span className="section-kicker">YOUR DATA. YOUR CHOICE.</span>
+          <h2>DPDP Consent &amp; Transparency Center</h2>
+          <p>Review exactly what is used, who receives it, and when your consent changed.</p>
+        </div>
+        <div className={`consent-status-large ${active ? "is-active" : "is-revoked"}`}>
+          {active ? <CheckCircle2 size={15} /> : <LockKeyhole size={15} />}
+          {active ? "Active" : "Revoked"}
+        </div>
+      </section>
+
+      <div className="consent-grid">
+        <section className="panel consent-detail">
+          <div className="section-heading-simple">
+            <div className="section-icon icon-blue"><EyeIcon /></div>
+            <div><span className="section-kicker">TRANSPARENCY</span><h3>What is shared</h3></div>
+          </div>
+          <p className="consent-intro">
+            Only consented, aggregated QR cash-flow metrics are used to explain a credit request.
+          </p>
+          <ul className="shared-list">
+            {[
+              "30-day and 7-day average QR inflows",
+              "Consistency score and unique hashed-payer count",
+              "Net surplus, safe loan cap, and recurring bill estimate",
+              "Risk-card summary for an individual lender",
+            ].map((item) => (
+              <li key={item}><CheckCircle2 size={16} />{item}</li>
+            ))}
+          </ul>
+          <div className="not-shared">
+            <LockKeyhole size={17} />
+            <div><b>Never shared or stored</b><span>Raw customer or supplier names, phone numbers, UPI IDs, or transaction-level statements.</span></div>
+          </div>
+          <div className="consent-scope">
+            <span>CONSENT SCOPE</span>
+            <code>{CONSENT_SCOPE}</code>
+          </div>
+        </section>
+
+        <section className="panel parties-panel">
+          <div className="section-heading-simple">
+            <div className="section-icon icon-green"><Users size={18} /></div>
+            <div><span className="section-kicker">EXACTLY 3 PARTIES</span><h3>Who receives the data</h3></div>
+          </div>
+          <div className="party-list">
+            <PartyItem number="01" title="AI Risk Engine" detail="Supabase + LLM Edge Function · aggregated metrics only" icon={<Activity size={17} />} />
+            <PartyItem number="02" title="Licensed NBFC-P2P Partner" detail="KYC, exposure checks, and T+1 escrow settlement" icon={<Landmark size={17} />} />
+            <PartyItem number="03" title="Individual P2P Lenders" detail="Risk Card summary only · no raw transactions" icon={<Handshake size={17} />} />
+          </div>
+          <div className="party-compliance"><Shield size={15} /> No pooled funds. No guaranteed returns.</div>
+        </section>
+      </div>
+
+      <section className="panel consent-audit-panel">
+        <div className="audit-heading">
+          <div className="section-heading-simple">
+            <div className="section-icon icon-amber"><Clock3 size={18} /></div>
+            <div><span className="section-kicker">AUDIT TRAIL</span><h3>Consent history</h3></div>
+          </div>
+          <button
+            className={`button ${active ? "button-danger" : "button-primary"}`}
+            onClick={onToggle}
+            disabled={busy}
+          >
+            {busy ? <RefreshCw className="animate-spin" size={15} /> : active ? <LockKeyhole size={15} /> : <Check size={15} />}
+            {active ? "Revoke consent" : "Grant consent again"}
+          </button>
+        </div>
+        <p className="audit-subtitle">
+          {active
+            ? `${merchant.name} has an active QR cash-flow summary consent. Revoking stops future reads for loan offers.`
+            : "Consent is revoked. No new cash-flow data is being fetched for future loan offers."}
+        </p>
+        {auditEvents.length > 0 ? (
+          <div className="audit-list">
+            {auditEvents.map((event) => (
+              <div className="audit-row" key={event.id}>
+                <span className={`audit-marker ${event.revoked ? "audit-marker-revoked" : ""}`}>
+                  {event.revoked ? <X size={13} /> : <Check size={13} />}
+                </span>
+                <div className="audit-event">
+                  <b>{event.action}</b>
+                  <span>{formatDate(event.timestamp)}</span>
+                </div>
+                <code>{event.scope}</code>
+                <span className={`audit-state ${event.revoked ? "audit-state-revoked" : ""}`}>
+                  {event.revoked ? "Revoked" : "Granted"}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="audit-empty"><Clock3 size={17} /> No consent events recorded yet.</div>
+        )}
+      </section>
+
+      <div className="consent-footer-note">
+        <Info size={15} />
+        Consent is purpose-specific and can be withdrawn at any time. Existing loan records and lender obligations are not erased by revocation.
+      </div>
+    </div>
+  );
+}
+
+function EyeIcon() {
+  return <Info size={18} />;
+}
+
+function PartyItem({
+  number,
+  title,
+  detail,
+  icon,
+}: {
+  number: string;
+  title: string;
+  detail: string;
+  icon: ReactNode;
+}) {
+  return (
+    <div className="party-item">
+      <span className="party-number">{number}</span>
+      <span className="party-icon">{icon}</span>
+      <div><b>{title}</b><span>{detail}</span></div>
+      <ArrowRight className="party-arrow" size={15} />
+    </div>
+  );
+}
+
+export default App;
