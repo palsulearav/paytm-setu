@@ -82,6 +82,8 @@ Merchant View  │  Lender View  │  DPDP Consent & Transparency Center
 1. **P2P Matching (Licensed NBFC-P2P Partner Route):**
    * Merchants view verified status, trust tier, and safe loan cap.
    * Individual lenders browse **AI Risk Cards** (never raw statements or customer identities) and explicitly pledge to specific borrowers across the lifecycle (`open` → `matched` → `disbursed` → `repaying` → `repaid` / `overdue`).
+   * Discovery supports tier/status filters and risk, fee, or amount sorting; each pledge requires explicit regulatory confirmation and records its lender link and due-date schedule in `repayments`.
+   * The lender portfolio exposes pledged/active/repaid totals and lifecycle actions, while the merchant loan page shows the same lifecycle stepper after refresh.
 2. **Proactive "Moment of Need" Detection:**
    * Automatically flags cash-flow dips (`>= 15%`) and upcoming recurring supplier bills (1–3 days out).
    * Pops up an LLM-generated nudge card with one-tap request for the exact shortfall.

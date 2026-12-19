@@ -701,18 +701,71 @@ function App() {
           item.id === loan.id ? { ...item, status: nextStatus } : item,
         ),
       );
-      if (nextStatus === "matched" && session?.role === "lender") {
-        const nextPledges = Array.from(new Set([...pledgedLoanIds, loan.id]));
-        setPledgedLoanIds(nextPledges);
-        savePledgedLoanIds(session.id, nextPledges);
-      }
       setToast({
-        message: `Loan status updated to ${nextStatus}.`,
+        message: `Loan status updated to ${nextStatus} at ${formatDate(new Date().toISOString())}.`,
         kind: "success",
       });
     } catch (error) {
       console.error("Could not update loan status.", error);
       setToast({ message: "Loan status update failed. Please retry.", kind: "error" });
+    } finally {
+      setBusy((current) => current === `loan-${loan.id}` ? null : current);
+    }
+  }
+
+  async function handlePledgeLoan(loan: LoanRequest): Promise<boolean> {
+    if (!session || session.role !== "lender" || loan.status !== "open") return false;
+    setBusy(`loan-${loan.id}`);
+    try {
+      if (source === "live" && supabase) {
+        const dueDate = new Date();
+        dueDate.setDate(dueDate.getDate() + (loan.tenure_days ?? 30));
+        const { data: scheduleLink, error: scheduleError } = await supabase
+          .from("repayments")
+          .insert({
+            loan_id: loan.id,
+            lender_id: session.id,
+            due_date: dueDate.toISOString().slice(0, 10),
+            amount_due: Number(loan.total_repayable),
+            amount_paid: 0,
+            status: "pending",
+          })
+          .select("id")
+          .single();
+        if (scheduleError) throw scheduleError;
+
+        try {
+          const { data, error } = await supabase
+            .from("loan_requests")
+            .update({ status: "matched" })
+            .eq("id", loan.id)
+            .eq("status", "open")
+            .select("id")
+            .maybeSingle();
+          if (error) throw error;
+          if (!data) throw new Error("Loan is no longer open for matching.");
+        } catch (error) {
+          const { error: rollbackError } = await supabase
+            .from("repayments")
+            .delete()
+            .eq("id", scheduleLink.id);
+          if (rollbackError) console.error("Could not remove the unmatched repayment link.", rollbackError);
+          throw error;
+        }
+      }
+
+      setLoans((current) =>
+        current.map((item) => item.id === loan.id ? { ...item, status: "matched" } : item),
+      );
+      const nextPledges = Array.from(new Set([...pledgedLoanIds, loan.id]));
+      setPledgedLoanIds(nextPledges);
+      savePledgedLoanIds(session.id, nextPledges);
+      setToast({ message: `Pledge confirmed at ${formatDate(new Date().toISOString())}.`, kind: "success" });
+      return true;
+    } catch (error) {
+      console.error("Could not pledge to the borrower.", error);
+      setToast({ message: "Could not confirm this pledge. Please retry.", kind: "error" });
+      return false;
     } finally {
       setBusy((current) => current === `loan-${loan.id}` ? null : current);
     }
@@ -1038,7 +1091,7 @@ function App() {
               setQuestions((current) => ({ ...current, [loanId]: value }))
             }
             onAsk={(loan, question) => void handleQuestion(loan, question)}
-            onStatus={(loan, status) => void handleLoanStatus(loan, status)}
+            onPledge={handlePledgeLoan}
             onSpeak={speakSummary}
           />
         )}
@@ -1336,12 +1389,13 @@ function MerchantLoansView({
   onSpeak: (text: string) => Promise<void>;
 }) {
   const merchantLoans = loans.filter(
-    (loan) => loan.borrower_id === merchantId && loan.status !== "repaid",
+    (loan) => loan.borrower_id === merchantId,
   );
   const activeTotal = merchantLoans.reduce(
-    (total, loan) => total + Number(loan.total_repayable),
+    (total, loan) => loan.status === "repaid" ? total : total + Number(loan.total_repayable),
     0,
   );
+  const activeCount = merchantLoans.filter((loan) => loan.status !== "repaid").length;
 
   return (
     <div className="view-stack">
@@ -1352,7 +1406,7 @@ function MerchantLoansView({
           <p>Every request has a fixed total obligation. Sales-linked repayment changes the pace, never the agreed amount.</p>
         </div>
         <div className="loan-overview-stats">
-          <div><b>{merchantLoans.length}</b><span>active requests</span></div>
+          <div><b>{activeCount}</b><span>active requests</span></div>
           <i />
           <div><b>{formatRupees(activeTotal)}</b><span>fixed total repayable</span></div>
         </div>
@@ -1377,6 +1431,7 @@ function MerchantLoansView({
                   <span>Fixed total <b>{formatRupees(loan.total_repayable)}</b></span>
                   <span>Repayment <b>{loan.repayment_mode === "sales_linked" ? "Sales-linked 10%" : "Fixed EMI"}</b></span>
                 </div>
+                <LifecycleStepper status={loan.status} />
               </div>
               <button
                 className="listen-button merchant-loan-listen"
@@ -1511,7 +1566,7 @@ function LenderView({
   answers,
   onQuestionChange,
   onAsk,
-  onStatus,
+  onPledge,
   onSpeak,
 }: {
   loans: LoanRequest[];
@@ -1524,9 +1579,37 @@ function LenderView({
   answers: Record<string, string>;
   onQuestionChange: (loanId: string, value: string) => void;
   onAsk: (loan: LoanRequest, question: string) => void;
-  onStatus: (loan: LoanRequest, status: LoanStatus) => void;
+  onPledge: (loan: LoanRequest) => Promise<boolean>;
   onSpeak: (text: string) => Promise<void>;
 }) {
+  const [tierFilter, setTierFilter] = useState<"all" | "A" | "B" | "C">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | LoanStatus>("all");
+  const [sortBy, setSortBy] = useState<"risk" | "fee" | "amount">("risk");
+  const [selectedLoan, setSelectedLoan] = useState<LoanRequest | null>(null);
+  const [regulatoryConfirmed, setRegulatoryConfirmed] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const visibleLoans = [...loans]
+    .filter((loan) => tierFilter === "all" || loan.risk_tier === tierFilter)
+    .filter((loan) => statusFilter === "all" || loan.status === statusFilter)
+    .sort((left, right) => {
+      if (sortBy === "fee") return Number(right.fee_amount) - Number(left.fee_amount);
+      if (sortBy === "amount") return Number(left.requested_amount) - Number(right.requested_amount);
+      return Number(left.risk_score) - Number(right.risk_score);
+    });
+
+  async function confirmPledge(): Promise<void> {
+    if (!selectedLoan || !regulatoryConfirmed) return;
+    setConfirming(true);
+    try {
+      if (await onPledge(selectedLoan)) {
+        setSelectedLoan(null);
+        setRegulatoryConfirmed(false);
+      }
+    } finally {
+      setConfirming(false);
+    }
+  }
+
   return (
     <div className="view-stack">
       <section className="lender-hero">
@@ -1541,21 +1624,46 @@ function LenderView({
 
       <div className="lender-compliance">
         <ShieldCheck size={18} />
-        <p><b>Individual borrower selection only.</b> No pooled funds, no guaranteed returns. KYC &amp; T+1 escrow run via licensed NBFC-P2P partner.</p>
+        <p>Individual borrower selection only · No pooled funds · No guaranteed returns · Raw UPI IDs and customer lists are never exposed.</p>
         <span>PARTNER ROUTE</span>
       </div>
 
+      <section className="loan-filters" aria-label="Filter and sort borrower requests">
+        <div className="filter-group">
+          <span>Tier</span>
+          {(["all", "A", "B", "C"] as const).map((tier) => (
+            <button type="button" className={tierFilter === tier ? "filter-pill filter-pill-active" : "filter-pill"} key={tier} onClick={() => setTierFilter(tier)}>
+              {tier === "all" ? "All" : `Tier ${tier}`}
+            </button>
+          ))}
+        </div>
+        <div className="filter-group">
+          <span>Status</span>
+          {(["all", "open", "matched", "repaying", "repaid", "overdue"] as const).map((status) => (
+            <button type="button" className={statusFilter === status ? "filter-pill filter-pill-active" : "filter-pill"} key={status} onClick={() => setStatusFilter(status)}>
+              {status === "all" ? "All" : status[0].toUpperCase() + status.slice(1)}
+            </button>
+          ))}
+        </div>
+        <label className="loan-sort">
+          <span>Sort by</span>
+          <select value={sortBy} onChange={(event) => setSortBy(event.target.value as typeof sortBy)}>
+            <option value="risk">Lowest Risk Score</option>
+            <option value="fee">Highest Fixed Return (Fee)</option>
+            <option value="amount">Smallest Amount</option>
+          </select>
+        </label>
+      </section>
+
       <section className="loan-card-grid">
-        {loans.map((loan) => {
+        {visibleLoans.map((loan) => {
           const borrower = borrowerById.get(loan.borrower_id);
           const isPrimary = borrower?.id === merchantId;
           const card = mockRiskCard(loan);
-          const nextStatus = STATUS_FLOW[loan.status];
           const canAsk = isPrimary && activeConsent && metrics !== null;
           const question = questions[loan.id] ?? "";
           const loadingQuestion = busy === `qa-${loan.id}`;
           const loadingStatus = busy === `loan-${loan.id}`;
-          const fixedTotal = Number(loan.total_repayable);
 
           return (
             <article className="loan-card" key={loan.id}>
@@ -1584,25 +1692,31 @@ function LenderView({
                 <div className="risk-watchout"><Info size={14} /><span>{card.watchout}</span></div>
               </div>
 
+              <LifecycleStepper status={loan.status} />
+
               <div className="loan-metrics-row">
                 <div>
                   <span>Consistency</span>
                   <b>{isPrimary && metrics && activeConsent ? formatPercent(metrics.consistencyScore) : "Not shared"}</b>
                 </div>
                 <div>
-                  <span>Unique payers</span>
+                  <span>Unique payers · SHA-256 verified</span>
                   <b>{isPrimary && metrics && activeConsent ? metrics.uniquePayerCount : "Not shared"}</b>
                 </div>
                 <div>
-                  <span>Fixed total repayable</span>
-                  <b>{formatRupees(fixedTotal)}</b>
+                  <span>DPDP Consent</span>
+                  <b className={isPrimary && activeConsent ? "trust-consent-active" : "trust-consent-private"}>
+                    {isPrimary && activeConsent ? "Active" : "Not shared"}
+                  </b>
                 </div>
               </div>
 
               <div className="loan-amount-line">
-                <div><span>Request</span><b>{formatRupees(loan.requested_amount)}</b></div>
+                <div><span>Principal</span><b>{formatRupees(loan.requested_amount)}</b></div>
                 <div><span>Agreed fee</span><b>{formatRupees(loan.fee_amount)}</b></div>
+                <div><span>Fixed total repayable</span><b>{formatRupees(loan.total_repayable)}</b></div>
                 <div><span>Tenure</span><b>{loan.tenure_days ? `${loan.tenure_days} days` : "Flexible"}</b></div>
+                <div><span>Mode</span><b>{loan.repayment_mode === "sales_linked" ? "10% Sales-Linked" : "Fixed EMI"}</b></div>
               </div>
 
               <div className="loan-status-row">
@@ -1610,28 +1724,17 @@ function LenderView({
                 {loan.status === "open" ? (
                   <button
                     className="button button-primary button-small"
-                    onClick={() => onStatus(loan, "matched")}
+                    onClick={() => {
+                      setSelectedLoan(loan);
+                      setRegulatoryConfirmed(false);
+                    }}
                     disabled={loadingStatus}
                   >
-                    {loadingStatus ? <RefreshCw size={14} className="animate-spin" /> : <Handshake size={14} />}
+                    <Handshake size={14} />
                     Pledge to This Borrower
                   </button>
-                ) : nextStatus ? (
-                  <button
-                    className="button button-outline button-small"
-                    onClick={() => onStatus(loan, nextStatus)}
-                    disabled={loadingStatus}
-                  >
-                    {loadingStatus ? <RefreshCw size={14} className="animate-spin" /> : <ArrowRight size={14} />}
-                    Advance to {nextStatus}
-                  </button>
-                ) : loan.status === "repaying" ? (
-                  <div className="loan-terminal-actions">
-                    <button className="button button-outline button-small" onClick={() => onStatus(loan, "repaid")}>Mark repaid</button>
-                    <button className="button button-danger button-small" onClick={() => onStatus(loan, "overdue")}>Mark overdue</button>
-                  </div>
                 ) : (
-                  <span className="terminal-label"><CheckCircle2 size={14} /> Lifecycle complete</span>
+                  <span className="terminal-label">{loan.status === "overdue" ? "Needs attention" : "Pledged / unavailable"}</span>
                 )}
               </div>
 
@@ -1697,6 +1800,38 @@ function LenderView({
           );
         })}
       </section>
+      {visibleLoans.length === 0 && (
+        <div className="pledged-empty"><Info size={20} /><b>No requests match these filters</b><span>Adjust the tier or status filters to see more borrowers.</span></div>
+      )}
+      {selectedLoan && (
+        <div className="modal-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget && !confirming) setSelectedLoan(null);
+        }}>
+          <section className="pledge-modal" role="dialog" aria-modal="true" aria-labelledby="pledge-modal-title">
+            <button className="modal-close" type="button" aria-label="Close confirmation" onClick={() => setSelectedLoan(null)} disabled={confirming}><X size={17} /></button>
+            <span className="section-kicker">INDIVIDUAL P2P COMMITMENT</span>
+            <h2 id="pledge-modal-title">Confirm this borrower pledge</h2>
+            <p className="pledge-modal-borrower">{borrowerById.get(selectedLoan.borrower_id)?.name ?? "Verified merchant"} · Tier {selectedLoan.risk_tier}</p>
+            <div className="pledge-economics">
+              <div><span>Principal</span><b>{formatRupees(selectedLoan.requested_amount)}</b></div>
+              <div><span>Agreed fee</span><b>{formatRupees(selectedLoan.fee_amount)}</b></div>
+              <div><span>Fixed total</span><b>{formatRupees(selectedLoan.total_repayable)}</b></div>
+            </div>
+            <div className="pledge-repayment-note"><ShieldCheck size={16} /><span>Repayment model: 10% of Daily QR, zero bounce fees — NOT profit-sharing.</span></div>
+            <label className="pledge-regulatory-check">
+              <input type="checkbox" checked={regulatoryConfirmed} onChange={(event) => setRegulatoryConfirmed(event.target.checked)} />
+              <span>I understand this is an individual P2P loan via a licensed NBFC-P2P partner (KYC &amp; T+1 escrow). Returns are not guaranteed.</span>
+            </label>
+            <div className="pledge-modal-actions">
+              <button className="button button-outline" type="button" onClick={() => setSelectedLoan(null)} disabled={confirming}>Cancel</button>
+              <button className="button button-primary" type="button" onClick={() => void confirmPledge()} disabled={!regulatoryConfirmed || confirming}>
+                {confirming ? <RefreshCw size={15} className="animate-spin" /> : <Handshake size={15} />}
+                Confirm pledge
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }
@@ -1716,7 +1851,10 @@ function PledgedLoansView({
 }) {
   const pledged = loans.filter((loan) => pledgedLoanIds.includes(loan.id));
   const totalPledged = pledged.reduce((sum, loan) => sum + Number(loan.requested_amount), 0);
-  const activeCount = pledged.filter((loan) => loan.status !== "repaid").length;
+  const activeCount = pledged.filter((loan) =>
+    loan.status === "matched" || loan.status === "disbursed" || loan.status === "repaying" || loan.status === "overdue",
+  ).length;
+  const expectedTotal = pledged.reduce((sum, loan) => sum + Number(loan.total_repayable), 0);
   const repaidCount = pledged.filter((loan) => loan.status === "repaid").length;
 
   return (
@@ -1727,10 +1865,11 @@ function PledgedLoansView({
           <h2>My Pledged Loans</h2>
           <p>Track only the individual borrower requests you selected.</p>
         </div>
-        <div className="pledged-summary-metrics">
-          <div><b>{formatRupees(totalPledged)}</b><span>Total pledged</span></div>
-          <div><b>{activeCount}</b><span>Active loans</span></div>
-          <div><b>{repaidCount}</b><span>Repaid</span></div>
+        <div className="pledged-kpi-grid">
+          <div className="pledged-kpi-card"><b>{formatRupees(totalPledged)}</b><span>Total Pledged</span></div>
+          <div className="pledged-kpi-card"><b>{activeCount}</b><span>Active / Repaying</span></div>
+          <div className="pledged-kpi-card"><b>{formatRupees(expectedTotal)}</b><span>Expected Fixed Total · Not guaranteed</span></div>
+          <div className="pledged-kpi-card"><b>{repaidCount}</b><span>Fully Repaid</span></div>
         </div>
       </section>
 
@@ -1751,17 +1890,18 @@ function PledgedLoansView({
                   </div>
                   <p>{mockRiskCard(loan).headline} · Fixed total {formatRupees(loan.total_repayable)}</p>
                   <span>Principal {formatRupees(loan.requested_amount)} <i /> Agreed fee {formatRupees(loan.fee_amount)}</span>
+                  <LifecycleStepper status={loan.status} />
                 </div>
                 <div className="pledged-actions">
                   {nextStatus ? (
                     <button className="button button-outline button-small" disabled={loading} onClick={() => onStatus(loan, nextStatus)}>
                       {loading ? <RefreshCw size={14} className="animate-spin" /> : <ArrowRight size={14} />}
-                      {nextStatus === "disbursed" ? "Mark disbursed" : "Start repayment"}
+                      {nextStatus === "disbursed" ? "Mark Disbursed (T+1 Escrow)" : "Start Repaying"}
                     </button>
                   ) : loan.status === "repaying" ? (
                     <>
-                      <button className="button button-outline button-small" disabled={loading} onClick={() => onStatus(loan, "repaid")}>Mark repaid</button>
-                      <button className="button button-danger button-small" disabled={loading} onClick={() => onStatus(loan, "overdue")}>Mark overdue</button>
+                      <button className="button button-outline button-small" disabled={loading} onClick={() => onStatus(loan, "repaid")}>Mark Repaid</button>
+                      <button className="button button-danger button-small" disabled={loading} onClick={() => onStatus(loan, "overdue")}>Mark Overdue</button>
                     </>
                   ) : (
                     <span className="terminal-label"><CheckCircle2 size={14} /> {loan.status === "overdue" ? "Needs attention" : "Lifecycle complete"}</span>
@@ -1797,6 +1937,32 @@ function StatusBadge({ status }: { status: LoanStatus }) {
     <span className={`status-badge status-${status}`}>
       <i /> {status}
     </span>
+  );
+}
+
+function LifecycleStepper({ status }: { status: LoanStatus }) {
+  const stages: { id: LoanStatus; label: string }[] = [
+    { id: "open", label: "Open" },
+    { id: "matched", label: "Matched" },
+    { id: "disbursed", label: "Disbursed" },
+    { id: "repaying", label: "Repaying" },
+    { id: "repaid", label: "Repaid" },
+  ];
+  const activeIndex = status === "overdue"
+    ? stages.findIndex((stage) => stage.id === "repaying")
+    : stages.findIndex((stage) => stage.id === status);
+
+  return (
+    <div className={`lifecycle-stepper ${status === "overdue" ? "lifecycle-overdue" : ""}`} aria-label={`Loan lifecycle: ${status === "overdue" ? "overdue" : status}`}>
+      {stages.map((stage, index) => (
+        <div className={`lifecycle-step ${index < activeIndex ? "lifecycle-step-done" : ""} ${index === activeIndex ? "lifecycle-step-current" : ""}`} key={stage.id}>
+          <i>{index < activeIndex ? <Check size={9} /> : index + 1}</i>
+          <span>{stage.label}</span>
+          {index < stages.length - 1 && <b aria-hidden="true" />}
+        </div>
+      ))}
+      {status === "overdue" && <span className="lifecycle-overdue-badge">Overdue</span>}
+    </div>
   );
 }
 
