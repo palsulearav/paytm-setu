@@ -19,6 +19,9 @@ import {
   type AuthSession,
 } from "../lib/auth";
 import type { DemoUser } from "../lib/types";
+import { isOtpVerified } from "../lib/otp";
+import { PAN_REGEX, hashPan, maskPan, savePanKyc } from "../lib/security";
+import OtpModal from "./OtpModal";
 
 type AuthMode = "signin" | "signup";
 
@@ -34,15 +37,59 @@ export default function LoginScreen({
   const [role, setRole] = useState<DemoUser["role"]>("merchant");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [pan, setPan] = useState("");
+  const [otpOpen, setOtpOpen] = useState(false);
+
+  async function completeSignup(): Promise<void> {
+    setBusy(true);
+    try {
+      const session = await signUpLocal({ name, email, password, role });
+      if (role === "merchant") {
+        const normalizedPan = pan.trim().toUpperCase();
+        savePanKyc(session.id, {
+          maskedPan: maskPan(normalizedPan),
+          panHash: await hashPan(normalizedPan),
+          verifiedAt: new Date().toISOString(),
+        });
+      }
+      setOtpOpen(false);
+      onAuthenticated(session);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not create account.");
+      setOtpOpen(false);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     setError("");
+    if (mode === "signup") {
+      if (role === "merchant") {
+        const normalizedPan = pan.trim().toUpperCase();
+        if (!PAN_REGEX.test(normalizedPan)) {
+          setError("Enter a valid Indian PAN in the format ABCDE1234F.");
+          return;
+        }
+      }
+      if (!isOtpVerified("signup", email)) {
+        setOtpOpen(true);
+        return;
+      }
+    }
     setBusy(true);
     try {
       const session = mode === "signin"
         ? await signIn(email, password)
         : await signUpLocal({ name, email, password, role });
+      if (mode === "signup" && role === "merchant") {
+        savePanKyc(session.id, {
+          maskedPan: maskPan(pan.trim().toUpperCase()),
+          panHash: await hashPan(pan.trim().toUpperCase()),
+          verifiedAt: new Date().toISOString(),
+        });
+      }
       onAuthenticated(session);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not authenticate.");
@@ -184,6 +231,25 @@ export default function LoginScreen({
                 />
               </div>
             </label>
+            {mode === "signup" && role === "merchant" && (
+              <label className="auth-field">
+                <span>PAN Card</span>
+                <div className="auth-input-wrap">
+                  <ShieldCheck size={16} />
+                  <input
+                    value={pan}
+                    onChange={(event) => setPan(event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 10))}
+                    placeholder="ABCDE1234F"
+                    autoComplete="off"
+                    maxLength={10}
+                    required
+                  />
+                </div>
+                <small className={PAN_REGEX.test(pan) ? "pan-valid" : "pan-format"}>
+                  {PAN_REGEX.test(pan) ? "PAN format valid" : "Format: 5 letters · 4 digits · 1 letter"}
+                </small>
+              </label>
+            )}
             <label className="auth-field">
               <span>Portal role</span>
               <div className="auth-input-wrap auth-select-wrap">
@@ -251,6 +317,16 @@ export default function LoginScreen({
           </div>
         </div>
       </section>
+      {otpOpen && (
+        <OtpModal
+          action="signup"
+          accountEmail={email}
+          title="Verify your sign-up"
+          description="Confirm the high-trust sign-up action with a one-time 6-digit code."
+          onCancel={() => setOtpOpen(false)}
+          onVerified={() => void completeSignup()}
+        />
+      )}
     </main>
   );
 }

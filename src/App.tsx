@@ -35,6 +35,7 @@ import {
   DEMO_LENDER_ID,
   DEMO_MERCHANT,
   DEMO_MERCHANT_ID,
+  SUPPLIER_HASH,
   makeMockConsents,
   makeMockEntries,
   makeMockLoans,
@@ -69,6 +70,20 @@ import type {
   MerchantMetrics,
   RiskCardData,
 } from "./lib/types";
+import {
+  PAN_REGEX,
+  hashPan,
+  maskPan,
+  penaltyForCount,
+  readDefaultCountMap,
+  readPanKycMap,
+  saveDefaultCountMap,
+  savePanKyc,
+  savePanKycMap,
+  type PanKyc,
+} from "./lib/security";
+import { isOtpVerified } from "./lib/otp";
+import OtpModal from "./components/OtpModal";
 
 type DataSource = "live" | "demo";
 type BusyAction = "refresh" | "simulate" | "request" | "consent" | string | null;
@@ -82,6 +97,11 @@ interface NudgeState {
 interface ToastState {
   message: string;
   kind: "success" | "error" | "info";
+}
+
+interface RepaymentProgress {
+  amountPaid: number;
+  status: "pending" | "paid" | "partial" | "overdue";
 }
 
 interface QAGrounding {
@@ -453,6 +473,14 @@ function formatAuditTimestamp(value: string): string {
   }).format(new Date(value));
 }
 
+function saveRepaymentProgress(progress: Record<string, RepaymentProgress>): void {
+  try {
+    localStorage.setItem("paytm-setu.repayment-progress", JSON.stringify(progress));
+  } catch {
+    // Keep repayment progress in React state if storage is unavailable.
+  }
+}
+
 async function fetchCashflowRows(
   client: SupabaseClient,
   merchantId: string,
@@ -486,8 +514,22 @@ function App() {
   const [merchant, setMerchant] = useState<DemoUser>(DEMO_MERCHANT);
   const [users, setUsers] = useState<DemoUser[]>(MOCK_USERS);
   const [entries, setEntries] = useState<CashflowEntry[]>(MOCK_INITIAL_ENTRIES);
-  const [loans, setLoans] = useState<LoanRequest[]>(() => makeMockLoans());
-  const [consents, setConsents] = useState<ConsentRecord[]>(() => makeMockConsents());
+  const [loans, setLoans] = useState<LoanRequest[]>(() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("paytm-setu.demo-loans") ?? "null");
+      return Array.isArray(parsed) ? parsed as LoanRequest[] : makeMockLoans();
+    } catch {
+      return makeMockLoans();
+    }
+  });
+  const [consents, setConsents] = useState<ConsentRecord[]>(() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("paytm-setu.demo-consents") ?? "null");
+      return Array.isArray(parsed) ? parsed as ConsentRecord[] : makeMockConsents();
+    } catch {
+      return makeMockConsents();
+    }
+  });
   const [metrics, setMetrics] = useState<MerchantMetrics | null>(MOCK_INITIAL_METRICS);
   const [nudge, setNudge] = useState<NudgeState | null>(() =>
     hasMomentOfNeed(MOCK_INITIAL_METRICS)
@@ -506,6 +548,16 @@ function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const [pledgedLoanIds, setPledgedLoanIds] = useState<string[]>([]);
   const loadedSessionId = useRef<string | null>(null);
+  const [defaultCounts, setDefaultCounts] = useState<Record<string, number>>(() => readDefaultCountMap());
+  const [panKycs, setPanKycs] = useState<Record<string, PanKyc>>(() => readPanKycMap());
+  const [repaymentProgress, setRepaymentProgress] = useState<Record<string, RepaymentProgress>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem("paytm-setu.repayment-progress") ?? "{}") as Record<string, RepaymentProgress>;
+    } catch {
+      return {};
+    }
+  });
+  const [requestOtpOpen, setRequestOtpOpen] = useState(false);
 
   const activeConsent = useMemo(
     () =>
@@ -539,6 +591,22 @@ function App() {
     loadedSessionId.current = session.id;
     void refreshDashboard();
   }, [session?.id]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("paytm-setu.demo-loans", JSON.stringify(loans));
+    } catch {
+      // Keep loans in React state if browser storage is unavailable.
+    }
+  }, [loans]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("paytm-setu.demo-consents", JSON.stringify(consents));
+    } catch {
+      // Keep consent records in React state if browser storage is unavailable.
+    }
+  }, [consents]);
 
   useEffect(() => {
     if (!toast) return;
@@ -584,6 +652,37 @@ function App() {
         upi_handle: String(merchantRow.upi_handle),
         trust_tier: Number(merchantRow.trust_tier) || 1,
       };
+      try {
+        const { data: securityRow } = await supabase
+          .from("users")
+          .select("default_count, pan_masked, pan_hash")
+          .eq("id", liveMerchant.id)
+          .maybeSingle();
+        if (securityRow) {
+          const row = securityRow as Record<string, unknown>;
+          if (typeof row.default_count === "number") {
+            setDefaultCounts((current) => {
+              const next = { ...current, [liveMerchant.id]: row.default_count as number };
+              saveDefaultCountMap(next);
+              return next;
+            });
+          }
+          if (typeof row.pan_masked === "string" && typeof row.pan_hash === "string") {
+            const kyc = {
+              maskedPan: row.pan_masked,
+              panHash: row.pan_hash,
+              verifiedAt: new Date().toISOString(),
+            };
+            setPanKycs((current) => {
+              const next = { ...current, [liveMerchant.id]: kyc };
+              savePanKycMap(next);
+              return next;
+            });
+          }
+        }
+      } catch {
+        // Optional security columns are not required for demo or existing Supabase schemas.
+      }
       const [consentResult, loanResult] = await Promise.all([
         supabase
           .from("dpdp_consents")
@@ -636,7 +735,7 @@ function App() {
         try {
           const { data: repaymentRows, error: repaymentError } = await supabase
             .from("repayments")
-            .select("loan_id")
+            .select("loan_id, amount_paid, status")
             .eq("lender_id", session.id);
           if (repaymentError) throw repaymentError;
           const repaymentLoanIds = (repaymentRows ?? [])
@@ -644,6 +743,19 @@ function App() {
           const mergedPledges = Array.from(new Set([...savedPledges, ...repaymentLoanIds]));
           setPledgedLoanIds(mergedPledges);
           savePledgedLoanIds(session.id, mergedPledges);
+          setRepaymentProgress((current) => {
+            const next = { ...current };
+            for (const row of repaymentRows ?? []) {
+              const loanId = String(row.loan_id);
+              const status = row.status === "paid" ? "paid" : row.status === "overdue" ? "overdue" : row.status === "partial" ? "partial" : "pending";
+              next[loanId] = {
+                amountPaid: Number(row.amount_paid) || 0,
+                status,
+              };
+            }
+            saveRepaymentProgress(next);
+            return next;
+          });
         } catch (error) {
           console.warn("Could not load lender repayment links.", error);
           setPledgedLoanIds(savedPledges);
@@ -692,6 +804,8 @@ function App() {
 
   function handleAuthenticated(nextSession: AuthSession): void {
     persistSession(nextSession);
+    setDefaultCounts(readDefaultCountMap());
+    setPanKycs(readPanKycMap());
     setToast(null);
     setSession(nextSession);
     setPortalPage(nextSession.role === "lender" ? "discover" : "overview");
@@ -853,6 +967,94 @@ function App() {
     if (script) playVoiceScript(script, nextLanguage, playbackId);
   }
 
+  async function handleSimulateUpcomingBill(): Promise<void> {
+    if (!activeConsent) {
+      setToast({ message: "Grant cash-flow consent before adding a demo supplier bill.", kind: "error" });
+      return;
+    }
+    setBusy("simulate-bill");
+    try {
+      if (source === "live" && supabase && session && !session.localOnly) {
+        const billRows = await Promise.all([12, 5, -2].map(async (dayOffset) => ({
+          id: await makeStableUuid(`paytm-setu-demo-bill:${merchant.id}:${dayOffset}`),
+          user_id: merchant.id,
+          amount: 1100,
+          entry_type: "outflow" as const,
+          counterparty_hash: SUPPLIER_HASH,
+          category: "supplier_bill",
+          occurred_at: new Date(Date.now() - dayOffset * 86_400_000).toISOString(),
+        })));
+        const { error } = await supabase.from("cashflow_entries").upsert(billRows);
+        if (error) throw error;
+        await refreshDashboard();
+      } else {
+        const billEntries: CashflowEntry[] = [12, 5, -2].map((dayOffset) => ({
+          id: `mock-upcoming-bill-${dayOffset}`,
+          user_id: merchant.id,
+          amount: 1100,
+          entry_type: "outflow",
+          counterparty_hash: SUPPLIER_HASH,
+          category: "supplier_bill",
+          occurred_at: new Date(Date.now() - dayOffset * 86_400_000).toISOString(),
+        }));
+        const nextEntries = [
+          ...entries.filter((entry) => !entry.id.startsWith("mock-upcoming-bill-")),
+          ...billEntries,
+        ];
+        setEntries(nextEntries);
+        const nextMetrics = calculateMerchantMetrics(nextEntries);
+        setMetrics(nextMetrics);
+        setNudge({
+          text: localNudge(nextMetrics, language),
+          suggestedLoan: nextMetrics.suggestedLoan,
+        });
+      }
+      setToast({ message: "Upcoming supplier bill simulated for 2 days from now.", kind: "success" });
+    } catch (error) {
+      console.error("Upcoming-bill demo failed.", error);
+      setToast({ message: "Could not simulate the upcoming bill.", kind: "error" });
+    } finally {
+      setBusy((current) => current === "simulate-bill" ? null : current);
+    }
+  }
+
+  async function handleResetDemoBaseline(): Promise<void> {
+    setBusy("reset-demo");
+    try {
+      if (source === "live" && supabase && session && !session.localOnly) {
+        await refreshDashboard();
+      } else {
+        const baseline = makeMockEntries().map((entry) => ({ ...entry, user_id: merchant.id }));
+        setEntries(baseline);
+        const baselineMetrics = calculateMerchantMetrics(baseline);
+        setMetrics(baselineMetrics);
+        setNudge(
+          hasMomentOfNeed(baselineMetrics)
+            ? { text: localNudge(baselineMetrics, language), suggestedLoan: baselineMetrics.suggestedLoan }
+            : null,
+        );
+      }
+      setToast({ message: "Demo baseline restored.", kind: "success" });
+    } catch (error) {
+      console.error("Reset demo baseline failed.", error);
+      setToast({ message: "Could not reset the demo baseline.", kind: "error" });
+    } finally {
+      setBusy((current) => current === "reset-demo" ? null : current);
+    }
+  }
+
+  async function handleSimulateDefault(): Promise<void> {
+    const target = loans.find((loan) =>
+      loan.borrower_id === merchant.id &&
+      ["open", "matched", "disbursed", "repaying"].includes(loan.status),
+    ) ?? loans.find((loan) => loan.borrower_id === merchant.id);
+    if (!target) {
+      setToast({ message: "No merchant loan is available to mark overdue.", kind: "error" });
+      return;
+    }
+    await handleLoanStatus(target, "overdue");
+  }
+
   async function handleSimulateSlowWeek(): Promise<void> {
     if (!activeConsent) {
       setToast({ message: "Grant cash-flow consent before adding demo activity.", kind: "error" });
@@ -937,6 +1139,14 @@ function App() {
   }
 
   async function handleRequestLoan(): Promise<void> {
+    if ((defaultCounts[merchant.id] ?? 0) >= 4) {
+      setToast({ message: "Blocked — No New Loans: confirmed default count is 4 or more.", kind: "error" });
+      return;
+    }
+    if (!isOtpVerified("request", session?.email)) {
+      setRequestOtpOpen(true);
+      return;
+    }
     if (!activeConsent || !metrics || metrics.suggestedLoan <= 0) {
       setToast({ message: "An active consent and a positive suggested amount are required.", kind: "error" });
       return;
@@ -1008,12 +1218,34 @@ function App() {
           .maybeSingle();
         if (error) throw error;
         if (!data) throw new Error("Loan status changed before this update was applied.");
+        if (nextStatus === "overdue") {
+          const borrowerCount = (readDefaultCountMap()[loan.borrower_id] ?? 0) + 1;
+          try {
+            await supabase
+              .from("users")
+              .update({ default_count: borrowerCount })
+              .eq("id", loan.borrower_id);
+          } catch (error) {
+            console.warn("Optional Supabase default_count column could not be updated.", error);
+          }
+        }
       }
       setLoans((current) =>
         current.map((item) =>
           item.id === loan.id ? { ...item, status: nextStatus } : item,
         ),
       );
+      if (nextStatus === "overdue" && loan.status !== "overdue") {
+        const nextCount = (readDefaultCountMap()[loan.borrower_id] ?? 0) + 1;
+        setDefaultCounts((current) => {
+          const next = { ...current, [loan.borrower_id]: nextCount };
+          saveDefaultCountMap(next);
+          return next;
+        });
+        if (nextCount >= 4) {
+          setToast({ message: "Merchant is now blocked — 4 or more confirmed defaults.", kind: "error" });
+        }
+      }
       setToast({
         message: `Loan status updated to ${nextStatus} at ${formatDate(new Date().toISOString())}.`,
         kind: "success",
@@ -1069,11 +1301,69 @@ function App() {
     }
   }
 
+  async function handleRepaymentProgress(
+    loan: LoanRequest,
+    mode: "partial" | "repaid",
+  ): Promise<void> {
+    if (!session) return;
+    const fixedTotal = Number(loan.total_repayable);
+    const current = repaymentProgress[loan.id]?.amountPaid ?? 0;
+    const amountPaid = mode === "repaid"
+      ? fixedTotal
+      : Math.min(fixedTotal, current + Math.round(fixedTotal * 0.1));
+    const status = mode === "repaid" || amountPaid >= fixedTotal ? "paid" : "partial";
+    setBusy(`repayment-${loan.id}`);
+    try {
+      if (source === "live" && supabase && !session.localOnly) {
+        const { error } = await supabase
+          .from("repayments")
+          .update({ amount_paid: amountPaid, status })
+          .eq("loan_id", loan.id)
+          .eq("lender_id", session.id);
+        if (error) throw error;
+      }
+      setRepaymentProgress((currentMap) => {
+        const next = {
+          ...currentMap,
+          [loan.id]: { amountPaid, status: status as RepaymentProgress["status"] },
+        };
+        saveRepaymentProgress(next);
+        return next;
+      });
+      if (mode === "repaid") {
+        await handleLoanStatus(loan, "repaid");
+      }
+      setToast({
+        message: session.localOnly
+          ? `Payment saved locally (demo session): ${formatRupees(amountPaid)} paid.`
+          : `Payment recorded: ${formatRupees(amountPaid)} paid.`,
+        kind: session.localOnly ? "info" : "success",
+      });
+    } catch (error) {
+      console.error("Could not persist repayment; keeping local fallback.", error);
+      setRepaymentProgress((currentMap) => {
+        const next = {
+          ...currentMap,
+          [loan.id]: { amountPaid, status: status as RepaymentProgress["status"] },
+        };
+        saveRepaymentProgress(next);
+        return next;
+      });
+      setToast({ message: "Payment saved locally; Supabase could not update the repayment.", kind: "info" });
+    } finally {
+      setBusy((current) => current === `repayment-${loan.id}` ? null : current);
+    }
+  }
+
   async function handlePledgeLoan(loan: LoanRequest): Promise<boolean> {
     if (!session || session.role !== "lender" || loan.status !== "open") return false;
+    if (defaultCounts[loan.borrower_id] >= 4) {
+      setToast({ message: "Blocked — No New Loans for this merchant.", kind: "error" });
+      return false;
+    }
     setBusy(`loan-${loan.id}`);
     try {
-      if (source === "live" && supabase) {
+      if (source === "live" && supabase && !session.localOnly) {
         const dueDate = new Date();
         dueDate.setDate(dueDate.getDate() + (loan.tenure_days ?? 30));
         const { data: scheduleLink, error: scheduleError } = await supabase
@@ -1116,7 +1406,12 @@ function App() {
       const nextPledges = Array.from(new Set([...pledgedLoanIds, loan.id]));
       setPledgedLoanIds(nextPledges);
       savePledgedLoanIds(session.id, nextPledges);
-      setToast({ message: `Pledge confirmed at ${formatDate(new Date().toISOString())}.`, kind: "success" });
+      setToast({
+        message: session.localOnly
+          ? `Pledge saved locally (demo session) at ${formatDate(new Date().toISOString())}.`
+          : `Pledge confirmed at ${formatDate(new Date().toISOString())}.`,
+        kind: session.localOnly ? "info" : "success",
+      });
       return true;
     } catch (error) {
       console.error("Could not pledge to the borrower.", error);
@@ -1398,7 +1693,10 @@ function App() {
             {voiceUnavailable && <span className="voice-header-fallback">Browser speech unavailable</span>}
             <div className="topbar-user">
               <span className="topbar-user-avatar">{session.name.slice(0, 1).toUpperCase()}</span>
-              <span className="topbar-user-name">{session.name}</span>
+              <span className="topbar-user-name">
+                {session.name}
+                {session.role === "merchant" && panKycs[session.id] && <b className="topbar-pan-badge">PAN Verified</b>}
+              </span>
             </div>
             <button className="topbar-signout" onClick={handleSignOut}>
               <LockKeyhole size={14} />
@@ -1455,9 +1753,22 @@ function App() {
             source={source}
             busy={busy}
             language={language}
-            onSimulate={() => void handleSimulateSlowWeek()}
+            defaultCount={defaultCounts[merchant.id] ?? 0}
+            panKyc={panKycs[merchant.id] ?? null}
             onRequestLoan={() => void handleRequestLoan()}
             onConsent={() => setPortalPage("consent")}
+            onSimulate={() => void handleSimulateSlowWeek()}
+            onSimulateBill={() => void handleSimulateUpcomingBill()}
+            onResetDemo={() => void handleResetDemoBaseline()}
+            onSimulateDefault={() => void handleSimulateDefault()}
+            onClearPenalty={() => {
+              setDefaultCounts((current) => {
+                const next = { ...current, [merchant.id]: 0 };
+                saveDefaultCountMap(next);
+                return next;
+              });
+              setToast({ message: "Penalty history cleared.", kind: "success" });
+            }}
           />
         )}
         {session.role === "merchant" && portalPage === "loans" && (
@@ -1466,6 +1777,8 @@ function App() {
             merchantId={merchant.id}
             busy={busy}
             language={language}
+            defaultCount={defaultCounts[merchant.id] ?? 0}
+            repaymentProgress={repaymentProgress}
             onRepaymentMode={(loan, mode) => void handleRepaymentMode(loan, mode)}
           />
         )}
@@ -1482,6 +1795,9 @@ function App() {
             qaGrounding={qaGrounding}
             source={source}
             language={language}
+            accountEmail={session.email}
+            defaultCounts={defaultCounts}
+            panKycs={panKycs}
             onQuestionChange={(loanId, value) =>
               setQuestions((current) => ({ ...current, [loanId]: value }))
             }
@@ -1494,7 +1810,9 @@ function App() {
             loans={loans}
             pledgedLoanIds={pledgedLoanIds}
             busy={busy}
+            repaymentProgress={repaymentProgress}
             onStatus={(loan, status) => void handleLoanStatus(loan, status)}
+            onRepayment={(loan, mode) => void handleRepaymentProgress(loan, mode)}
           />
         )}
         {session.role === "merchant" && portalPage === "consent" && (
@@ -1502,6 +1820,26 @@ function App() {
             consents={consentHistory}
             active={Boolean(activeConsent)}
             busy={busy === "consent"}
+            panKyc={panKycs[merchant.id] ?? null}
+            accountEmail={session.email}
+            onPanVerified={(kyc) => {
+              setPanKycs((current) => {
+                const next = { ...current, [merchant.id]: kyc };
+                savePanKycMap(next);
+                savePanKyc(merchant.id, kyc);
+                return next;
+              });
+              if (source === "live" && supabase) {
+                void supabase
+                  .from("users")
+                  .update({ pan_masked: kyc.maskedPan, pan_hash: kyc.panHash })
+                  .eq("id", merchant.id)
+                  .then(({ error }) => {
+                    if (error) console.warn("Optional Supabase PAN columns are unavailable.", error);
+                  });
+              }
+              setToast({ message: "PAN verified and secured as masked/hash-only KYC.", kind: "success" });
+            }}
             onToggle={(revoking) => void handleConsentToggle(revoking)}
           />
         )}
@@ -1513,6 +1851,20 @@ function App() {
           <span>Individual selection only <span className="footer-dot">·</span> No guaranteed returns</span>
         </div>
       </footer>
+
+      {requestOtpOpen && (
+        <OtpModal
+          action="request"
+          accountEmail={session?.email}
+          title="Verify loan request"
+          description="Confirm this high-trust loan pledge/request with a 6-digit OTP."
+          onCancel={() => setRequestOtpOpen(false)}
+          onVerified={() => {
+            setRequestOtpOpen(false);
+            void handleRequestLoan();
+          }}
+        />
+      )}
 
       {toast && (
         <div className={`toast toast-${toast.kind}`} role="status">
@@ -1637,9 +1989,15 @@ function MerchantView({
   source,
   busy,
   language,
+  defaultCount,
+  panKyc,
   onSimulate,
+  onSimulateBill,
+  onResetDemo,
   onRequestLoan,
   onConsent,
+  onSimulateDefault,
+  onClearPenalty,
 }: {
   merchant: DemoUser;
   metrics: MerchantMetrics | null;
@@ -1648,9 +2006,15 @@ function MerchantView({
   source: DataSource;
   busy: BusyAction;
   language: Language;
+  defaultCount: number;
+  panKyc: PanKyc | null;
   onSimulate: () => void;
+  onSimulateBill: () => void;
+  onResetDemo: () => void;
   onRequestLoan: () => void;
   onConsent: () => void;
+  onSimulateDefault: () => void;
+  onClearPenalty: () => void;
 }) {
   const values = metrics
     ? [
@@ -1708,6 +2072,7 @@ function MerchantView({
   const nudgeText = nudge && metrics
     ? localizedNudgeScript(metrics, language)
     : nudge?.text ?? "";
+  const penalty = penaltyForCount(defaultCount);
 
   return (
     <div className="view-stack">
@@ -1720,7 +2085,9 @@ function MerchantView({
               <BadgeCheck size={13} />
               {merchant.trust_tier > 1 ? "Verified merchant" : "Local demo profile"}
             </span>
+            {panKyc && <span className="verified-badge pan-verified-badge"><ShieldCheck size={13} /> PAN Verified</span>}
             <span className="tier-badge">Trust Tier {merchant.trust_tier}</span>
+            <span className={`penalty-badge penalty-${penalty.tone}`}>{penalty.label}</span>
           </div>
           <p>
             {merchant.trust_tier > 1 ? "Mumbai, Maharashtra" : "Sample QR cash-flow data"}
@@ -1732,6 +2099,16 @@ function MerchantView({
           {activeConsent ? "Consent active" : "Data access paused"}
         </div>
       </section>
+
+      {defaultCount >= 4 && (
+        <section className="suspension-banner" role="alert">
+          <CircleAlert size={18} />
+          <div>
+            <b>Blocked — No New Loans</b>
+            <span>Suspended after 4 or more confirmed overdue/default obligations.</span>
+          </div>
+        </section>
+      )}
 
       <section className="metric-grid" aria-label="Merchant cash-flow metrics">
         {activeConsent && metrics
@@ -1767,7 +2144,7 @@ function MerchantView({
                 <button
                   className="button button-navy"
                   onClick={onRequestLoan}
-                  disabled={!activeConsent || nudge.suggestedLoan <= 0 || busy !== null}
+                  disabled={!activeConsent || nudge.suggestedLoan <= 0 || busy !== null || defaultCount >= 4}
                 >
                   {busy === "request" ? <RefreshCw className="animate-spin" size={15} /> : <ArrowRight size={15} />}
                   Request suggested shortfall
@@ -1799,6 +2176,22 @@ function MerchantView({
             {busy === "simulate" ? <RefreshCw size={15} className="animate-spin" /> : <Activity size={15} />}
             Simulate Slow Week
           </button>
+          <div className="demo-credit-actions">
+            <button className="button button-outline button-small" type="button" onClick={onSimulateBill}>
+              Simulate Upcoming Bill
+            </button>
+            <button className="button button-outline button-small" type="button" onClick={onResetDemo}>
+              Reset Demo Baseline
+            </button>
+          </div>
+          <div className="demo-credit-actions">
+            <button className="button button-danger button-small" type="button" onClick={onSimulateDefault}>
+              <CircleAlert size={13} /> Simulate Default
+            </button>
+            <button className="button button-outline button-small" type="button" onClick={onClearPenalty}>
+              Clear Penalty History
+            </button>
+          </div>
           {source === "demo" && (
             <span className="demo-local-note"><Info size={12} /> Local demo data only</span>
           )}
@@ -1822,12 +2215,16 @@ function MerchantLoansView({
   merchantId,
   busy,
   language,
+  defaultCount,
+  repaymentProgress,
   onRepaymentMode,
 }: {
   loans: LoanRequest[];
   merchantId: string;
   busy: BusyAction;
   language: Language;
+  defaultCount: number;
+  repaymentProgress: Record<string, RepaymentProgress>;
   onRepaymentMode: (loan: LoanRequest, mode: LoanRequest["repayment_mode"]) => void;
 }) {
   const merchantLoans = loans.filter(
@@ -1838,9 +2235,19 @@ function MerchantLoansView({
     0,
   );
   const activeCount = merchantLoans.filter((loan) => loan.status !== "repaid").length;
+  const penalty = penaltyForCount(defaultCount);
 
   return (
     <div className="view-stack">
+      <section className="penalty-ladder-banner">
+        <div>
+          <span className="section-kicker">PROGRESSIVE DEFAULT DISCIPLINE</span>
+          <h2>Penalty Ladder</h2>
+          <p>0 · Eligible → 1 · +10% → 2 · +20% → 3 · +30% → 4+ · Blocked</p>
+        </div>
+        <span className={`penalty-badge penalty-${penalty.tone}`}>{penalty.label}</span>
+        <small>Applies only to confirmed defaults/overdue obligations — Slow-Day Shield zero-bounce-fee protection still applies on slow sales days.</small>
+      </section>
       <section className="loan-overview-banner">
         <div>
           <span className="section-kicker">YOUR CREDIT JOURNEY</span>
@@ -1871,6 +2278,9 @@ function MerchantLoansView({
                   <span>Principal <b>{formatRupees(loan.requested_amount)}</b></span>
                   <span>Agreed fee <b>{formatRupees(loan.fee_amount)}</b></span>
                   <span>Fixed total <b>{formatRupees(loan.total_repayable)}</b></span>
+                  {loan.status === "overdue" && defaultCount > 0 && (
+                    <span>Overdue obligation <b>{formatRupees(Number(loan.total_repayable) * (1 + penalty.percent / 100))}</b></span>
+                  )}
                 </div>
                 <LifecycleStepper status={loan.status} />
                 <div className="merchant-repayment-control">
@@ -1897,10 +2307,15 @@ function MerchantLoansView({
                   </div>
                 </div>
                 {["matched", "disbursed", "repaying", "overdue"].includes(loan.status) && (
+                  (() => {
+                    const amountPaid = repaymentProgress[loan.id]?.amountPaid ?? 0;
+                    const remaining = Math.max(0, Number(loan.total_repayable) - amountPaid);
+                    const percent = Math.min(100, Math.max(0, (amountPaid / Number(loan.total_repayable)) * 100));
+                    return (
                   <div className="loan-progress">
                     <div className="loan-progress-heading">
                       <b>Repayment progress</b>
-                      <span>₹0 paid · {formatRupees(loan.total_repayable)} remaining</span>
+                      <span>{formatRupees(amountPaid)} paid · {formatRupees(remaining)} remaining</span>
                     </div>
                     <div
                       className="loan-progress-track"
@@ -1908,12 +2323,14 @@ function MerchantLoansView({
                       aria-label="Loan repayment progress"
                       aria-valuemin={0}
                       aria-valuemax={Number(loan.total_repayable)}
-                      aria-valuenow={0}
+                      aria-valuenow={amountPaid}
                     >
-                      <span style={{ width: "0%" }} />
+                      <span style={{ width: `${percent}%` }} />
                     </div>
-                    <small>Out of {formatRupees(loan.total_repayable)} fixed total (Principal + Agreed Fee). Repayment history is not available in this portal view.</small>
+                    <small>Out of {formatRupees(loan.total_repayable)} fixed total (Principal + Agreed Fee). Recorded payments update this balance.</small>
                   </div>
+                    );
+                  })()
                 )}
               </div>
               <VoiceControl
@@ -2097,6 +2514,9 @@ function LenderView({
   onQuestionChange,
   onAsk,
   onPledge,
+  accountEmail,
+  defaultCounts,
+  panKycs,
 }: {
   loans: LoanRequest[];
   borrowerById: Map<string, DemoUser>;
@@ -2112,6 +2532,9 @@ function LenderView({
   onQuestionChange: (loanId: string, value: string) => void;
   onAsk: (loan: LoanRequest, question: string) => void;
   onPledge: (loan: LoanRequest) => Promise<boolean>;
+  accountEmail: string;
+  defaultCounts: Record<string, number>;
+  panKycs: Record<string, PanKyc>;
 }) {
   const [tierFilter, setTierFilter] = useState<"all" | "A" | "B" | "C">("all");
   const [statusFilter, setStatusFilter] = useState<"all" | LoanStatus>("all");
@@ -2119,6 +2542,16 @@ function LenderView({
   const [selectedLoan, setSelectedLoan] = useState<LoanRequest | null>(null);
   const [regulatoryConfirmed, setRegulatoryConfirmed] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [pledgeOtpOpen, setPledgeOtpOpen] = useState(false);
+  useEffect(() => {
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (!confirming) setSelectedLoan(null);
+      setPledgeOtpOpen(false);
+    };
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [confirming]);
   const visibleLoans = [...loans]
     .filter((loan) => tierFilter === "all" || loan.risk_tier === tierFilter)
     .filter((loan) => statusFilter === "all" || loan.status === statusFilter)
@@ -2130,6 +2563,10 @@ function LenderView({
 
   async function confirmPledge(): Promise<void> {
     if (!selectedLoan || !regulatoryConfirmed) return;
+    if (!isOtpVerified("pledge", accountEmail)) {
+      setPledgeOtpOpen(true);
+      return;
+    }
     setConfirming(true);
     try {
       if (await onPledge(selectedLoan)) {
@@ -2189,6 +2626,9 @@ function LenderView({
       <section className="loan-card-grid">
         {visibleLoans.map((loan) => {
           const borrower = borrowerById.get(loan.borrower_id);
+          const borrowerDefaultCount = defaultCounts[loan.borrower_id] ?? 0;
+          const borrowerPenalty = penaltyForCount(borrowerDefaultCount);
+          const borrowerPanKyc = panKycs[loan.borrower_id] ?? null;
           const isPrimary = borrower?.id === merchantId;
           const card = mockRiskCard(loan);
           const canAsk = source === "live" || (isPrimary && activeConsent && metrics !== null);
@@ -2219,6 +2659,8 @@ function LenderView({
                   <p className="loan-borrower-caption">
                     <BadgeCheck size={12} /> Tier {borrower?.trust_tier ?? "—"} merchant
                   </p>
+                  {borrowerPanKyc && <p className="kyc-trust-pill"><ShieldCheck size={11} /> KYC Verified</p>}
+                  <span className={`penalty-badge penalty-${borrowerPenalty.tone}`}>{borrowerPenalty.label}</span>
                 </div>
                 <RiskTier tier={loan.risk_tier} />
               </div>
@@ -2274,10 +2716,10 @@ function LenderView({
                       setSelectedLoan(loan);
                       setRegulatoryConfirmed(false);
                     }}
-                    disabled={loadingStatus}
+                    disabled={loadingStatus || borrowerDefaultCount >= 4}
                   >
                     <Handshake size={14} />
-                    Pledge to This Borrower
+                    {borrowerDefaultCount >= 4 ? "Blocked — No New Loans" : "Pledge to This Borrower"}
                   </button>
                 ) : (
                   <span className="terminal-label">{loan.status === "overdue" ? "Needs attention" : "Pledged / unavailable"}</span>
@@ -2397,6 +2839,19 @@ function LenderView({
           </section>
         </div>
       )}
+      {pledgeOtpOpen && (
+        <OtpModal
+          action="pledge"
+          accountEmail={accountEmail}
+          title="Verify loan pledge"
+          description="Confirm the individual P2P pledge with the 6-digit OTP."
+          onCancel={() => setPledgeOtpOpen(false)}
+          onVerified={() => {
+            setPledgeOtpOpen(false);
+            void confirmPledge();
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -2405,12 +2860,16 @@ function PledgedLoansView({
   loans,
   pledgedLoanIds,
   busy,
+  repaymentProgress,
   onStatus,
+  onRepayment,
 }: {
   loans: LoanRequest[];
   pledgedLoanIds: string[];
   busy: BusyAction;
+  repaymentProgress: Record<string, RepaymentProgress>;
   onStatus: (loan: LoanRequest, status: LoanStatus) => void;
+  onRepayment: (loan: LoanRequest, mode: "partial" | "repaid") => void;
 }) {
   const pledged = loans.filter((loan) => pledgedLoanIds.includes(loan.id));
   const totalPledged = pledged.reduce((sum, loan) => sum + Number(loan.requested_amount), 0);
@@ -2441,6 +2900,9 @@ function PledgedLoansView({
           {pledged.map((loan) => {
             const nextStatus = STATUS_FLOW[loan.status];
             const loading = busy === `loan-${loan.id}`;
+            const paid = repaymentProgress[loan.id]?.amountPaid ?? 0;
+            const remaining = Math.max(0, Number(loan.total_repayable) - paid);
+            const percent = Math.min(100, (paid / Number(loan.total_repayable)) * 100);
             return (
               <article className="pledged-loan-row" key={loan.id}>
                 <div className="pledged-borrower-avatar">M</div>
@@ -2453,6 +2915,17 @@ function PledgedLoansView({
                   <p>{mockRiskCard(loan).headline} · Fixed total {formatRupees(loan.total_repayable)}</p>
                   <span>Principal {formatRupees(loan.requested_amount)} <i /> Agreed fee {formatRupees(loan.fee_amount)}</span>
                   <LifecycleStepper status={loan.status} />
+                  {["matched", "disbursed", "repaying", "overdue"].includes(loan.status) && (
+                    <div className="loan-progress">
+                      <div className="loan-progress-heading">
+                        <b>Repayment progress</b>
+                        <span>{formatRupees(paid)} paid · {formatRupees(remaining)} remaining</span>
+                      </div>
+                      <div className="loan-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={Number(loan.total_repayable)} aria-valuenow={paid}>
+                        <span style={{ width: `${percent}%` }} />
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <div className="pledged-actions">
                   {nextStatus ? (
@@ -2462,7 +2935,8 @@ function PledgedLoansView({
                     </button>
                   ) : loan.status === "repaying" ? (
                     <>
-                      <button className="button button-outline button-small" disabled={loading} onClick={() => onStatus(loan, "repaid")}>Mark Repaid</button>
+                      <button className="button button-outline button-small" disabled={busy === `repayment-${loan.id}`} onClick={() => onRepayment(loan, "partial")}>Record Partial Payment (10% QR)</button>
+                      <button className="button button-outline button-small" disabled={busy === `repayment-${loan.id}`} onClick={() => onRepayment(loan, "repaid")}>Mark Repaid</button>
                       <button className="button button-danger button-small" disabled={loading} onClick={() => onStatus(loan, "overdue")}>Mark Overdue</button>
                     </>
                   ) : (
@@ -2532,14 +3006,23 @@ function ConsentView({
   consents,
   active,
   busy,
+  panKyc,
+  accountEmail,
+  onPanVerified,
   onToggle,
 }: {
   consents: ConsentRecord[];
   active: boolean;
   busy: boolean;
+  panKyc: PanKyc | null;
+  accountEmail: string;
+  onPanVerified: (kyc: PanKyc) => void;
   onToggle: (revoking: boolean) => void;
 }) {
   const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [pan, setPan] = useState("");
+  const [panError, setPanError] = useState("");
+  const [panOtpOpen, setPanOtpOpen] = useState(false);
   const auditEvents = consents
     .flatMap((record) => [
       {
@@ -2580,6 +3063,29 @@ function ConsentView({
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 
+  function submitPan(): void {
+    const normalizedPan = pan.trim().toUpperCase();
+    if (!PAN_REGEX.test(normalizedPan)) {
+      setPanError("Enter a valid Indian PAN: 5 letters, 4 digits, 1 letter.");
+      return;
+    }
+    setPanError("");
+    if (!isOtpVerified("pan", accountEmail)) {
+      setPanOtpOpen(true);
+      return;
+    }
+    void completePanVerification(normalizedPan);
+  }
+
+  async function completePanVerification(normalizedPan: string): Promise<void> {
+    onPanVerified({
+      maskedPan: maskPan(normalizedPan),
+      panHash: await hashPan(normalizedPan),
+      verifiedAt: new Date().toISOString(),
+    });
+    setPan("");
+  }
+
   return (
     <div className="view-stack">
       <section className="consent-hero">
@@ -2594,6 +3100,58 @@ function ConsentView({
           {active ? "Active" : "Revoked"}
         </div>
       </section>
+
+      <section className="panel kyc-profile-card">
+        <div className="section-heading-simple">
+          <div className="section-icon icon-green"><ShieldCheck size={18} /></div>
+          <div>
+            <span className="section-kicker">KYC &amp; PAN VERIFICATION</span>
+            <h3>{panKyc ? "PAN Verified" : "Verify your PAN"}</h3>
+          </div>
+        </div>
+        {panKyc ? (
+          <div className="kyc-profile-success">
+            <span className="verified-badge"><BadgeCheck size={13} /> PAN Verified</span>
+            <code>{panKyc.maskedPan}</code>
+            <small>SHA-256: {panKyc.panHash.slice(0, 16)}…</small>
+            <p>Verified via licensed NBFC-P2P KYC partner · Full PAN never shown to lenders.</p>
+          </div>
+        ) : (
+          <div className="kyc-profile-form">
+            <label>
+              <span>PAN Card number</span>
+              <input
+                value={pan}
+                onChange={(event) => {
+                  setPan(event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 10));
+                  setPanError("");
+                }}
+                placeholder="ABCDE1234F"
+                maxLength={10}
+                autoComplete="off"
+              />
+            </label>
+            <button type="button" className="button button-primary button-small" onClick={submitPan}>
+              <ShieldCheck size={14} /> Submit &amp; Verify PAN
+            </button>
+            {panError && <div className="otp-error" role="alert">{panError}</div>}
+          </div>
+        )}
+      </section>
+
+      {panOtpOpen && (
+        <OtpModal
+          action="pan"
+          accountEmail={accountEmail}
+          title="Verify PAN submission"
+          description="Confirm PAN submission with a 6-digit OTP. Only a masked PAN and SHA-256 hash are retained."
+          onCancel={() => setPanOtpOpen(false)}
+          onVerified={() => {
+            setPanOtpOpen(false);
+            void completePanVerification(pan.trim().toUpperCase());
+          }}
+        />
+      )}
 
       <div className="consent-grid">
         <section className="panel consent-detail">

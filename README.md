@@ -94,8 +94,8 @@ Merchant View  │  Lender View  │  DPDP Consent & Transparency Center
 4. **Interactive Lender "What-If" Q&A on Risk Cards:**
    * Prompt input beneath every Risk Card with 3 starter chips:
      * *"What if weekend sales drop 20%?"*
-     * *"Why is this merchant Tier A?"*
-     * *"How long to repay at 10% QR?"*
+     * *"Is the Safe Loan Cap conservative enough?"*
+     * *"How does Slow-Day Shield protect repayment?"*
    * Grounded strictly in that merchant's aggregated metrics (2–3 sentences, exact ₹ figures).
 5. **Multilingual Voice AI (TTS):**
    * One-tap **Listen** button on nudges, Risk Cards, and repayment summaries in **English (`en-IN`)**, **Hindi (`hi-IN`)**, and **Marathi (`mr-IN`)** via `window.speechSynthesis`.

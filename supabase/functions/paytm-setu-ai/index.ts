@@ -350,8 +350,28 @@ function fallbackNudge(stats: MerchantStats, language: Language): string {
   return `${reason} ${loanText}`;
 }
 
-function fallbackAnswer(metrics: QAGroundedMetrics, question: string): string {
+function fallbackAnswer(metrics: QAGroundedMetrics, question: string, language: Language): string {
   const lowerQuestion = question.toLowerCase();
+  if (language === "hi") {
+    if (/shield|slow.day|repayment|कर्ज|भुगतान/.test(lowerQuestion)) {
+      const deduction = Math.min(metrics.qr_7d_daily_avg * 0.1, metrics.fixed_total);
+      return `7-दिन के QR औसत ${formatRupees(metrics.qr_7d_daily_avg)} पर 10% Slow-Day Shield कटौती ${formatRupees(deduction)} है, जो ${formatRupees(metrics.fixed_total)} तय कुल से अधिक नहीं होगी। यह निश्चित कर्ज़ है, लाभ-साझाकरण नहीं, और धीमे दिन बाउंस शुल्क नहीं लगता।`;
+    }
+    if (/safe loan cap|conservative|cap|लोन|ऋण/.test(lowerQuestion)) {
+      return `30-दिन का निव्वळ अधिशेष ${formatRupees(metrics.net_surplus)} है और 40% Safe Loan Cap ${formatRupees(metrics.safe_loan_cap)} है; तय कुल भुगतान ${formatRupees(metrics.fixed_total)} है। यह पूर्वानुमानित आय की गारंटी नहीं है।`;
+    }
+    return `30-दिन का दैनिक QR औसत ${formatRupees(metrics.qr_30d_daily_avg)}, consistency ${metrics.consistency_percent}% और unique payers ${metrics.unique_payers} हैं। Safe Loan Cap ${formatRupees(metrics.safe_loan_cap)} तथा तय कुल ${formatRupees(metrics.fixed_total)} है।`;
+  }
+  if (language === "mr") {
+    if (/shield|slow.day|repayment|कर्ज|परतफेड/.test(lowerQuestion)) {
+      const deduction = Math.min(metrics.qr_7d_daily_avg * 0.1, metrics.fixed_total);
+      return `7-दिवसांच्या QR सरासरी ${formatRupees(metrics.qr_7d_daily_avg)} वर 10% Slow-Day Shield कपात ${formatRupees(deduction)} आहे, ती ${formatRupees(metrics.fixed_total)} निश्चित एकूण रकमेपेक्षा जास्त नाही. हा निश्चित कर्जाचा परतफेड आहे, नफ्यातील वाटा नाही, आणि मंद दिवशी बाउन्स शुल्क नाही.`;
+    }
+    if (/safe loan cap|conservative|cap|loan|कर्ज/.test(lowerQuestion)) {
+      return `30-दिवसांचा निव्वळ अधिशेष ${formatRupees(metrics.net_surplus)} आहे आणि 40% Safe Loan Cap ${formatRupees(metrics.safe_loan_cap)} आहे; निश्चित एकूण परतफेड ${formatRupees(metrics.fixed_total)} आहे. ही परताव्याची हमी नाही.`;
+    }
+    return `30-दिवसांची दैनिक QR सरासरी ${formatRupees(metrics.qr_30d_daily_avg)}, consistency ${metrics.consistency_percent}% आणि unique payers ${metrics.unique_payers} आहेत. Safe Loan Cap ${formatRupees(metrics.safe_loan_cap)} आणि निश्चित एकूण ${formatRupees(metrics.fixed_total)} आहे.`;
+  }
   const dropMatch = lowerQuestion.match(/(\d+(?:\.\d+)?)\s*%/);
   const daysMatch = lowerQuestion.match(/(\d+)\s*days?/);
   if (dropMatch && daysMatch && /\b(drop|fall|decreas|slow)\b/.test(lowerQuestion)) {
@@ -401,7 +421,7 @@ function makeFallback(
 ): RiskCard | string {
   if (mode === "tts") return String(body.text).trim();
   if (mode === "qa" && qaMetrics) {
-    return fallbackAnswer(qaMetrics, String(body.question));
+    return fallbackAnswer(qaMetrics, String(body.question), language);
   }
   if (!stats) throw new Error("Stats are required for this fallback.");
   if (mode === "risk_card") return fallbackRiskCard(stats);
