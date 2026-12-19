@@ -42,6 +42,58 @@ export const DEMO_CREDENTIALS: DemoCredential[] = [
     role: "lender",
     user: DEMO_LENDER,
   },
+  {
+    name: "Patel Medical & General",
+    email: "patel@paytmsetu.demo",
+    password: "demo123",
+    role: "merchant",
+    user: {
+      id: "10000000-0000-0000-0000-000000000002",
+      role: "merchant",
+      name: "Patel Medical & General",
+      upi_handle: "patel.demo@paytm",
+      trust_tier: 2,
+    },
+  },
+  {
+    name: "Desai Tiffin & Snacks",
+    email: "desai@paytmsetu.demo",
+    password: "demo123",
+    role: "merchant",
+    user: {
+      id: "10000000-0000-0000-0000-000000000004",
+      role: "merchant",
+      name: "Desai Tiffin & Snacks",
+      upi_handle: "desai.demo@paytm",
+      trust_tier: 1,
+    },
+  },
+  {
+    name: "Ananya Kulkarni",
+    email: "ananya@paytmsetu.demo",
+    password: "demo123",
+    role: "lender",
+    user: {
+      id: "10000000-0000-0000-0000-000000000005",
+      role: "lender",
+      name: "Ananya Kulkarni",
+      upi_handle: "ananya.demo@paytm",
+      trust_tier: 1,
+    },
+  },
+  {
+    name: "Vikram Joshi",
+    email: "vikram@paytmsetu.demo",
+    password: "demo123",
+    role: "lender",
+    user: {
+      id: "10000000-0000-0000-0000-000000000006",
+      role: "lender",
+      name: "Vikram Joshi",
+      upi_handle: "vikram.demo@paytm",
+      trust_tier: 1,
+    },
+  },
 ];
 
 export function readSession(): AuthSession | null {

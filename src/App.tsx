@@ -636,12 +636,13 @@ function App() {
 
     setBusy("refresh");
     try {
-      const { data: merchantRow, error: merchantError } = await supabase
+      const merchantQuery = supabase
         .from("users")
         .select("id, role, name, upi_handle, trust_tier")
-        .eq("name", "Sharma Chai & Kirana")
-        .eq("role", "merchant")
-        .maybeSingle();
+        .eq("role", "merchant");
+      const { data: merchantRow, error: merchantError } = session.role === "merchant"
+        ? await merchantQuery.eq("id", session.id).maybeSingle()
+        : await merchantQuery.eq("name", "Sharma Chai & Kirana").maybeSingle();
       if (merchantError) throw merchantError;
       if (!merchantRow) throw new Error("Demo merchant not found. Run the Supabase demo seed SQL.");
 
