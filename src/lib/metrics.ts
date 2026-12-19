@@ -16,7 +16,9 @@ export function calculateMerchantMetrics(
     const time = Date.parse(entry.occurred_at);
     return time >= baselineCutoff && time <= now.getTime();
   });
-  const inflows = recent.filter((entry) => entry.entry_type === "inflow");
+  const inflows = recent.filter(
+    (entry) => entry.entry_type === "inflow" && entry.category === "qr_sale",
+  );
   const outflows = recent.filter((entry) => entry.entry_type === "outflow");
   const baselineTotal = sumAmounts(inflows);
   const currentTotal = sumAmounts(

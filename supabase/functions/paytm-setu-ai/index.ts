@@ -29,6 +29,7 @@ interface CashflowEntry {
   amount: number | string;
   entry_type: EntryType;
   counterparty_hash: string;
+  category: string | null;
   occurred_at: string;
 }
 
@@ -157,7 +158,7 @@ async function fetchAllOutflows(
   for (let offset = 0; ; offset += PAGE_SIZE) {
     const { data, error } = await supabase
       .from("cashflow_entries")
-      .select("amount, entry_type, counterparty_hash, occurred_at")
+      .select("amount, entry_type, counterparty_hash, category, occurred_at")
       .eq("user_id", merchantId)
       .eq("entry_type", "outflow")
       .order("occurred_at", { ascending: true })
@@ -178,7 +179,7 @@ async function fetchRecentEntries(
   for (let offset = 0; ; offset += PAGE_SIZE) {
     const { data, error } = await supabase
       .from("cashflow_entries")
-      .select("amount, entry_type, counterparty_hash, occurred_at")
+      .select("amount, entry_type, counterparty_hash, category, occurred_at")
       .eq("user_id", merchantId)
       .gte("occurred_at", since)
       .order("occurred_at", { ascending: true })
@@ -204,7 +205,9 @@ async function calculateStats(
   ]);
 
   const recentEntries = recentResult;
-  const inflows = recentEntries.filter((entry) => entry.entry_type === "inflow");
+  const inflows = recentEntries.filter(
+    (entry) => entry.entry_type === "inflow" && entry.category === "qr_sale",
+  );
   const recentOutflows = recentEntries.filter(
     (entry) => entry.entry_type === "outflow",
   );
@@ -446,7 +449,7 @@ async function resolveMerchantId(
 
 Deno.serve(async (request: Request): Promise<Response> => {
   if (request.method === "OPTIONS") {
-    return new Response("ok", { headers: corsHeaders });
+    return new Response(null, { status: 204, headers: corsHeaders });
   }
   if (request.method !== "POST") {
     return jsonResponse({ error: "Method not allowed." }, 405);
