@@ -429,35 +429,35 @@ function makeFallback(
   throw new Error("Q&A metrics are required for this fallback.");
 }
 
-async function generateWithOpenAI(
+async function generateWithGemini(
   apiKey: string,
+  model: string,
   mode: Mode,
   userMessage: string,
   language: Language,
 ): Promise<string> {
-  const response = await fetch("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
+  const prompt = `${getPrompt(mode, language)}\n\n${userMessage}`;
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.2, maxOutputTokens: 256 },
+      }),
     },
-    body: JSON.stringify({
-      model: "gpt-4o-mini",
-      temperature: 0.2,
-      max_tokens: mode === "qa" ? 120 : 180,
-      messages: [
-        { role: "system", content: getPrompt(mode, language) },
-        { role: "user", content: userMessage },
-      ],
-    }),
-  });
+  );
   if (!response.ok) {
-    throw new Error(`OpenAI returned HTTP ${response.status}.`);
+    throw new Error(`Gemini returned HTTP ${response.status}.`);
   }
-  const payload = await response.json();
-  const content = payload?.choices?.[0]?.message?.content;
+  const data = await response.json();
+  const content = data?.candidates?.[0]?.content?.parts?.[0]?.text;
   if (typeof content !== "string" || content.trim().length === 0) {
-    throw new Error("OpenAI returned an empty response.");
+    throw new Error("Gemini returned an empty response.");
   }
   return content.trim();
 }
@@ -680,7 +680,8 @@ Deno.serve(async (request: Request): Promise<Response> => {
       }
     }
 
-    const apiKey = Deno.env.get("OPENAI_API_KEY");
+    const apiKey = Deno.env.get("GEMINI_API_KEY");
+    const model = Deno.env.get("GEMINI_MODEL") || "gemini-2.0-flash";
     let result: RiskCard | string;
     if (!apiKey) {
       result = makeFallback(mode, stats, body, language, qaMetrics);
@@ -704,8 +705,9 @@ Deno.serve(async (request: Request): Promise<Response> => {
       }
 
       try {
-        const generated = await generateWithOpenAI(
+        const generated = await generateWithGemini(
           apiKey,
+          model,
           mode,
           userMessage,
           language,
@@ -713,7 +715,7 @@ Deno.serve(async (request: Request): Promise<Response> => {
         if (mode === "risk_card") {
           const parsed: unknown = JSON.parse(generated);
           if (!isRiskCard(parsed)) {
-            throw new Error("OpenAI risk card did not match the required JSON shape.");
+            throw new Error("Gemini risk card did not match the required JSON shape.");
           }
           result = parsed;
         } else {
@@ -725,14 +727,14 @@ Deno.serve(async (request: Request): Promise<Response> => {
               !isConciseAnswer(generated) ||
               !exactValues.every((value) => generated.includes(value))
             ) {
-              throw new Error("OpenAI Q&A response was not concise and grounded in exact metrics.");
+              throw new Error("Gemini Q&A response was not concise and grounded in exact metrics.");
             }
           }
           result = generated;
         }
         llmUsed = mode === "qa";
       } catch (error) {
-        console.error("OpenAI generation failed; using deterministic fallback.", error);
+        console.error("Gemini generation failed; using deterministic fallback.", error);
         result = makeFallback(mode, stats, body, language, qaMetrics);
       }
     }
