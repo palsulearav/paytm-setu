@@ -77,6 +77,11 @@ interface ToastState {
   kind: "success" | "error" | "info";
 }
 
+interface QAGrounding {
+  json: string;
+  sentToLlm: boolean;
+}
+
 const LANGUAGES: { id: Language; label: string; speech: string }[] = [
   { id: "en", label: "English", speech: "en-IN" },
   { id: "hi", label: "हिन्दी", speech: "hi-IN" },
@@ -89,9 +94,10 @@ const STATUS_FLOW: Partial<Record<LoanStatus, LoanStatus>> = {
 };
 
 const QUESTION_STARTERS = [
-  "What if weekend sales drop 20%?",
-  "Why is this merchant Tier A?",
-  "How long to repay at 10% QR?",
+  "What if sales drop 30% for 5 days?",
+  "Is the Safe Loan Cap conservative enough?",
+  "How does Slow-Day Shield protect repayment?",
+  "Summarize the fraud & circular-transaction checks.",
 ];
 
 const MOCK_INITIAL_ENTRIES = makeMockEntries();
@@ -140,6 +146,40 @@ function parseRiskCard(value: unknown): RiskCardData | null {
     strengths: value.strengths,
     watchout: value.watchout,
   };
+}
+
+function makeLocalQAMetrics(metrics: MerchantMetrics, loan: LoanRequest) {
+  return {
+    qr_30d_daily_avg: metrics.baselineDailyAvg,
+    qr_7d_daily_avg: metrics.currentDailyAvg,
+    consistency_percent: Math.round(metrics.consistencyScore * 10000) / 100,
+    unique_payers: metrics.uniquePayerCount,
+    unique_payer_ratio_percent: Math.round(metrics.uniquePayerRatio * 10000) / 100,
+    safe_loan_cap: metrics.safeLoanCap,
+    fixed_total: Number(loan.total_repayable),
+    principal: Number(loan.requested_amount),
+    agreed_fee: Number(loan.fee_amount),
+    net_surplus: metrics.netSurplus,
+  };
+}
+
+function isConciseAnswer(answer: string): boolean {
+  const sentences = answer.match(/[.!?](?:\s|$)/g)?.length ?? 0;
+  return sentences >= 2 && sentences <= 3;
+}
+
+function redactQuestion(question: string, names: string[]): string {
+  let redacted = question;
+  for (const name of names) {
+    if (name.trim()) {
+      redacted = redacted.replace(new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "[borrower]");
+    }
+  }
+  return redacted
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[redacted identifier]")
+    .replace(/\b[A-Z0-9._-]{2,}@[A-Z0-9.-]{2,}\b/gi, "[redacted identifier]")
+    .replace(/(^|[^\w])\+?\d[\d\s().-]{7,}\d(?=$|[^\w])/g, "$1[redacted number]")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f-]{27,}\b/gi, "[redacted identifier]");
 }
 
 function parseLoan(value: unknown): LoanRequest | null {
@@ -250,6 +290,7 @@ function App() {
   );
   const [questions, setQuestions] = useState<Record<string, string>>({});
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [qaGrounding, setQaGrounding] = useState<Record<string, QAGrounding>>({});
   const [busy, setBusy] = useState<BusyAction>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [pledgedLoanIds, setPledgedLoanIds] = useState<string[]>([]);
@@ -433,6 +474,7 @@ function App() {
     setPortalPage(nextSession.role === "lender" ? "discover" : "overview");
     setQuestions({});
     setAnswers({});
+    setQaGrounding({});
     setBusy(null);
     setPledgedLoanIds(readPledgedLoanIds(nextSession.id));
 
@@ -903,43 +945,102 @@ function App() {
     question: string,
   ): Promise<void> {
     const borrower = borrowerById.get(loan.borrower_id);
-    if (!borrower || borrower.id !== merchant.id || !activeConsent || !metrics) {
+    if (!borrower) {
       setAnswers((current) => ({
         ...current,
-        [loan.id]: "Consented cash-flow metrics are not available for this borrower.",
+        [loan.id]: `This request has a fixed total of ${formatRupees(loan.total_repayable)}. Borrower-specific aggregate metrics are not available in this portal view.`,
       }));
       return;
     }
+    const safeQuestion = redactQuestion(
+      question,
+      users.flatMap((user) => [user.name, user.upi_handle]),
+    );
+    const localMetrics = borrower.id === merchant.id && activeConsent ? metrics : null;
+    const localPayload = localMetrics
+      ? { metrics: makeLocalQAMetrics(localMetrics, loan), question: safeQuestion }
+      : {
+          metrics: {
+            principal: Number(loan.requested_amount),
+            agreed_fee: Number(loan.fee_amount),
+            fixed_total: Number(loan.total_repayable),
+          },
+          question: safeQuestion,
+        };
     setBusy(`qa-${loan.id}`);
     try {
       let answer: string | null = null;
+      let payload: unknown = localPayload;
+      let sentToLlm = false;
+      let consentUnavailable = false;
       if (source === "live" && supabase) {
         try {
           const { data, error } = await supabase.functions.invoke("paytm-setu-ai", {
             body: {
               mode: "qa",
               loan_id: loan.id,
-              question,
+              question: safeQuestion,
               lang: language,
             },
           });
-          if (!error && isRecord(data) && typeof data.result === "string") {
-            answer = data.result;
-          } else if (error) {
+          if (isRecord(data)) {
+            consentUnavailable = data.consent_required === true || data.consent_revoked === true;
+            if (isRecord(data.grounded_payload)) payload = data.grounded_payload;
+            sentToLlm = data.llm_used === true;
+            if (!error && typeof data.result === "string") answer = data.result;
+          }
+          if (error) {
             console.warn("Q&A function unavailable; using grounded local response.", error);
           }
         } catch (error) {
           console.warn("Q&A request failed; using grounded local response.", error);
         }
       }
-      if (!answer) answer = localAnswer(question, metrics, loan);
-      setAnswers((current) => ({ ...current, [loan.id]: answer! }));
+      if (answer && !isConciseAnswer(answer)) {
+        console.warn("Q&A response was not 2–3 sentences; using the deterministic response.");
+        answer = null;
+      }
+      if (!answer) {
+        if (consentUnavailable) {
+          payload = {
+            metrics: {
+              principal: Number(loan.requested_amount),
+              agreed_fee: Number(loan.fee_amount),
+              fixed_total: Number(loan.total_repayable),
+            },
+            question: safeQuestion,
+          };
+        }
+        answer = consentUnavailable
+          ? `This request has a fixed total of ${formatRupees(loan.total_repayable)}. Borrower-specific metrics are unavailable because active data consent is required.`
+          : localMetrics
+            ? localAnswer(safeQuestion, localMetrics, loan)
+            : localLoanOnlyAnswer(safeQuestion, loan);
+        sentToLlm = false;
+      }
+      setAnswers((current) => ({ ...current, [loan.id]: answer }));
+      setQaGrounding((current) => ({
+        ...current,
+        [loan.id]: { json: JSON.stringify(payload, null, 2), sentToLlm },
+      }));
     } catch (error) {
       console.error("Lender Q&A failed.", error);
       setToast({ message: "Could not answer that question.", kind: "error" });
     } finally {
       setBusy((current) => current === `qa-${loan.id}` ? null : current);
     }
+  }
+
+  async function speakAnswer(text: string): Promise<void> {
+    if (!text.trim()) return;
+    if (!("speechSynthesis" in window)) {
+      setToast({ message: "Speech playback is not supported in this browser.", kind: "error" });
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = LANGUAGES.find((item) => item.id === language)?.speech ?? "en-IN";
+    window.speechSynthesis.speak(utterance);
   }
 
   async function speakSummary(text: string): Promise<void> {
@@ -971,29 +1072,38 @@ function App() {
 
   function localAnswer(question: string, currentMetrics: MerchantMetrics, loan: LoanRequest): string {
     const lower = question.toLowerCase();
-    if (/return|yield|profit/.test(lower)) {
-      return `The current 30-day net cashflow is ${formatRupees(currentMetrics.netSurplus)} and the requested fixed total is ${formatRupees(loan.total_repayable)}. Returns are not guaranteed.`;
-    }
-    if (/why|tier/.test(lower)) {
-      return `This request is Tier ${loan.risk_tier} with a recorded risk score of ${Number(loan.risk_score).toFixed(0)}. The merchant has ${formatPercent(currentMetrics.consistencyScore)} inflow-day consistency and ${currentMetrics.uniquePayerCount} distinct hashed payers; this is a discovery summary, not a lending approval.`;
-    }
     const drop = lower.match(/(\d+(?:\.\d+)?)\s*%/);
-    if (drop && /drop|fall|slow|decreas/.test(lower)) {
+    const days = lower.match(/(\d+)\s*days?/);
+    if (drop && days && /drop|fall|slow|decreas/.test(lower)) {
       const percent = Number(drop[1]);
       const nextDaily = Math.max(
         0,
         currentMetrics.currentDailyAvg * (1 - percent / 100),
       );
-      return `A ${percent}% drop from the current daily QR average of ${formatRupees(currentMetrics.currentDailyAvg)} gives ${formatRupees(nextDaily)} per day (${formatRupees(currentMetrics.currentDailyAvg)} × ${1 - percent / 100}). The fixed total repayment remains ${formatRupees(loan.total_repayable)}.`;
+      const reducedSales = currentMetrics.currentDailyAvg * percent / 100 * Number(days[1]);
+      return `A ${percent}% drop from the 7-day QR average of ${formatRupees(currentMetrics.currentDailyAvg)} gives ${formatRupees(nextDaily)} daily, or ${formatRupees(reducedSales)} less QR inflow over ${days[1]} days. The fixed total remains ${formatRupees(loan.total_repayable)}; this is a scenario calculation, not a forecast.`;
     }
-    const estimatedDays =
-      currentMetrics.currentDailyAvg > 0
-        ? Math.ceil(Number(loan.total_repayable) / (currentMetrics.currentDailyAvg * 0.1))
-        : null;
-    if (/how long|repay|10%|tier/.test(lower)) {
-      return `The request has a fixed total repayment of ${formatRupees(loan.total_repayable)}. At 10% of the current daily QR average (${formatRupees(currentMetrics.currentDailyAvg)}), a simple estimate is ${estimatedDays ?? "not available"} days; actual timing depends on sales and is not guaranteed.`;
+    if (/safe loan cap|conservative|cap/.test(lower)) {
+      return `The 30-day net surplus is ${formatRupees(currentMetrics.netSurplus)}, producing a 40% Safe Loan Cap of ${formatRupees(currentMetrics.safeLoanCap)}; the request's fixed total is ${formatRupees(loan.total_repayable)}. This cap is a screening limit from aggregated history, not a guarantee of affordability or repayment.`;
     }
-    return `The 30-day daily QR average is ${formatRupees(currentMetrics.baselineDailyAvg)}, the current 7-day average is ${formatRupees(currentMetrics.currentDailyAvg)}, and the fixed total repayment is ${formatRupees(loan.total_repayable)}. A lender must review the full request and partner checks.`;
+    if (/shield|slow.day|repayment/.test(lower)) {
+      const deduction = Math.min(currentMetrics.currentDailyAvg * 0.1, Number(loan.total_repayable));
+      return `At the 7-day QR average of ${formatRupees(currentMetrics.currentDailyAvg)}, a 10% Slow-Day Shield deduction is ${formatRupees(deduction)}, capped by the ${formatRupees(loan.total_repayable)} fixed total. It is fixed debt repayment rather than profit-sharing, with zero bounce fees on slow days.`;
+    }
+    if (/fraud|circular|transaction check/.test(lower)) {
+      return `Aggregates show ${currentMetrics.uniquePayerCount} distinct hashed payers (${formatPercent(currentMetrics.uniquePayerRatio)} of QR inflow records) and ${formatPercent(currentMetrics.consistencyScore)} inflow-day consistency. These figures do not confirm fraud or circular-transaction checks; they only describe aggregated payer patterns.`;
+    }
+    return `The 30-day QR daily average is ${formatRupees(currentMetrics.baselineDailyAvg)}, consistency is ${formatPercent(currentMetrics.consistencyScore)}, and there are ${currentMetrics.uniquePayerCount} unique payers. The Safe Loan Cap is ${formatRupees(currentMetrics.safeLoanCap)} and the fixed total is ${formatRupees(loan.total_repayable)}.`;
+  }
+
+  function localLoanOnlyAnswer(question: string, loan: LoanRequest): string {
+    const lower = question.toLowerCase();
+    const detail = /fraud|circular/.test(lower)
+      ? "No aggregated payer metrics or fraud-check results are available locally, so these checks cannot be verified."
+      : /safe loan cap|conservative|cap/.test(lower)
+        ? "The Safe Loan Cap and cash-flow averages are not available locally, so its conservatism cannot be assessed."
+        : "Borrower-specific QR and payer aggregates are unavailable locally, so no sales-drop or fraud conclusion can be grounded.";
+    return `The request lists ${formatRupees(loan.requested_amount)} principal plus ${formatRupees(loan.fee_amount)} agreed fee, for a ${formatRupees(loan.total_repayable)} fixed total. ${detail}`;
   }
 
   const activeLanguage = LANGUAGES.find((item) => item.id === language) ?? LANGUAGES[0];
@@ -1129,10 +1239,13 @@ function App() {
             busy={busy}
             questions={questions}
             answers={answers}
+            qaGrounding={qaGrounding}
+            source={source}
             onQuestionChange={(loanId, value) =>
               setQuestions((current) => ({ ...current, [loanId]: value }))
             }
             onAsk={(loan, question) => void handleQuestion(loan, question)}
+            onListenAnswer={speakAnswer}
             onPledge={handlePledgeLoan}
             onSpeak={speakSummary}
           />
@@ -1687,8 +1800,11 @@ function LenderView({
   busy,
   questions,
   answers,
+  qaGrounding,
+  source,
   onQuestionChange,
   onAsk,
+  onListenAnswer,
   onPledge,
   onSpeak,
 }: {
@@ -1700,8 +1816,11 @@ function LenderView({
   busy: BusyAction;
   questions: Record<string, string>;
   answers: Record<string, string>;
+  qaGrounding: Record<string, QAGrounding>;
+  source: DataSource;
   onQuestionChange: (loanId: string, value: string) => void;
   onAsk: (loan: LoanRequest, question: string) => void;
+  onListenAnswer: (text: string) => Promise<void>;
   onPledge: (loan: LoanRequest) => Promise<boolean>;
   onSpeak: (text: string) => Promise<void>;
 }) {
@@ -1783,7 +1902,7 @@ function LenderView({
           const borrower = borrowerById.get(loan.borrower_id);
           const isPrimary = borrower?.id === merchantId;
           const card = mockRiskCard(loan);
-          const canAsk = isPrimary && activeConsent && metrics !== null;
+          const canAsk = source === "live" || (isPrimary && activeConsent && metrics !== null);
           const question = questions[loan.id] ?? "";
           const loadingQuestion = busy === `qa-${loan.id}`;
           const loadingStatus = busy === `loan-${loan.id}`;
@@ -1862,13 +1981,21 @@ function LenderView({
               </div>
 
               <div className="qa-section">
-                <div className="qa-title"><MessageCircle size={15} /><b>Ask a what-if</b><span>Grounded in consented metrics</span></div>
+                <div className="qa-title">
+                  <MessageCircle size={15} />
+                  <b>Ask What-If AI</b>
+                  <span className="qa-grounding-badge">Grounded in Aggregated Metrics · No Hallucinated Forecasts</span>
+                </div>
                 <div className="question-chips">
                   {QUESTION_STARTERS.map((starter) => (
                     <button
                       type="button"
                       key={starter}
-                      onClick={() => onQuestionChange(loan.id, starter)}
+                      disabled={!canAsk || loadingQuestion}
+                      onClick={() => {
+                        onQuestionChange(loan.id, starter);
+                        onAsk(loan, starter);
+                      }}
                     >
                       {starter}
                     </button>
@@ -1884,7 +2011,7 @@ function LenderView({
                   <input
                     value={question}
                     onChange={(event) => onQuestionChange(loan.id, event.target.value)}
-                    placeholder="Ask about a sales drop, repayment, or risk…"
+                    placeholder="Ask about this borrower's aggregated metrics…"
                     aria-label={`Ask a question about ${borrower?.name ?? "the borrower"}`}
                   />
                   <button
@@ -1893,17 +2020,25 @@ function LenderView({
                     disabled={!question.trim() || loadingQuestion || !canAsk}
                     title={!canAsk ? "Consent-based metrics are not available for this borrower." : "Ask question"}
                   >
-                    {loadingQuestion ? <RefreshCw size={15} className="animate-spin" /> : <ArrowRight size={16} />}
+                    {loadingQuestion ? <RefreshCw size={14} className="animate-spin" /> : <>Ask <ArrowRight size={14} /></>}
                   </button>
                 </form>
                 {answers[loan.id] && (
-                  <div className="qa-answer">
-                    <Sparkles size={14} />
-                    <p>{answers[loan.id]}</p>
-                    <button aria-label="Listen to answer" onClick={() => void onSpeak(answers[loan.id])}>
-                      <Headphones size={14} />
-                    </button>
-                  </div>
+                  <>
+                    <div className="qa-answer">
+                      <Sparkles size={14} />
+                      <p>{answers[loan.id]}</p>
+                      <button aria-label="Listen to answer" onClick={() => void onListenAnswer(answers[loan.id])}>
+                        <Headphones size={14} /><span>Listen</span>
+                      </button>
+                    </div>
+                    {qaGrounding[loan.id] && (
+                      <details className="qa-json-toggle">
+                        <summary>{qaGrounding[loan.id].sentToLlm ? "View JSON Sent to LLM" : "View Local Grounding JSON"}</summary>
+                        <pre>{qaGrounding[loan.id].json}</pre>
+                      </details>
+                    )}
+                  </>
                 )}
                 {!canAsk && (
                   <p className="qa-consent-note"><LockKeyhole size={12} /> Only consented merchant metrics can be used for Q&amp;A.</p>

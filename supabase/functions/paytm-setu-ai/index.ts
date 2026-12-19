@@ -54,6 +54,25 @@ interface MerchantStats {
   suggested_loan: number;
 }
 
+interface QAGroundedMetrics {
+  qr_30d_daily_avg: number;
+  qr_7d_daily_avg: number;
+  consistency_percent: number;
+  unique_payers: number;
+  unique_payer_ratio_percent: number;
+  safe_loan_cap: number;
+  fixed_total: number;
+  principal: number;
+  agreed_fee: number;
+  net_surplus: number;
+}
+
+interface LoanTerms {
+  requested_amount: number;
+  fee_amount: number;
+  total_repayable: number;
+}
+
 interface RiskCard {
   headline: string;
   summary: string;
@@ -331,22 +350,33 @@ function fallbackNudge(stats: MerchantStats, language: Language): string {
   return `${reason} ${loanText}`;
 }
 
-function fallbackAnswer(stats: MerchantStats, question: string): string {
+function fallbackAnswer(metrics: QAGroundedMetrics, question: string): string {
   const lowerQuestion = question.toLowerCase();
-  if (/\b(return|returns|yield|profit)\b/.test(lowerQuestion)) {
-    return `Recent 30-day net cashflow is ${formatRupees(stats.net_surplus)}, and the suggested loan amount is ${formatRupees(stats.suggested_loan)}. Returns are not guaranteed.`;
-  }
-
   const dropMatch = lowerQuestion.match(/(\d+(?:\.\d+)?)\s*%/);
-  if (dropMatch && /\b(drop|fall|decreas|slow)\b/.test(lowerQuestion)) {
+  const daysMatch = lowerQuestion.match(/(\d+)\s*days?/);
+  if (dropMatch && daysMatch && /\b(drop|fall|decreas|slow)\b/.test(lowerQuestion)) {
     const drop = Number(dropMatch[1]);
-    const simulated = roundMoney(
-      Math.max(0, stats.current_daily_avg * (1 - drop / 100)),
-    );
-    return `A ${drop}% drop from the current daily QR average of ${formatRupees(stats.current_daily_avg)} would be ${formatRupees(simulated)} per day. The recorded 30-day net cashflow is ${formatRupees(stats.net_surplus)}; this is a calculation, not a repayment guarantee.`;
+    const simulated = Math.max(0, metrics.qr_7d_daily_avg * (1 - drop / 100));
+    const reducedSales = metrics.qr_7d_daily_avg * drop / 100 * Number(daysMatch[1]);
+    return `A ${drop}% drop from the 7-day QR average of ${formatRupees(metrics.qr_7d_daily_avg)} gives ${formatRupees(simulated)} daily, or ${formatRupees(reducedSales)} less QR inflow over ${daysMatch[1]} days. The fixed total remains ${formatRupees(metrics.fixed_total)}; this is a scenario calculation, not a forecast.`;
+  }
+  if (/safe loan cap|conservative|cap/.test(lowerQuestion)) {
+    return `The 30-day net surplus is ${formatRupees(metrics.net_surplus)}, producing a 40% Safe Loan Cap of ${formatRupees(metrics.safe_loan_cap)}; the request's fixed total is ${formatRupees(metrics.fixed_total)}. This cap is a screening limit from aggregated history, not a guarantee of affordability or repayment.`;
+  }
+  if (/shield|slow.day|repayment/.test(lowerQuestion)) {
+    const deduction = Math.min(metrics.qr_7d_daily_avg * 0.1, metrics.fixed_total);
+    return `At the 7-day QR average of ${formatRupees(metrics.qr_7d_daily_avg)}, a 10% Slow-Day Shield deduction is ${formatRupees(deduction)}, capped by the ${formatRupees(metrics.fixed_total)} fixed total. It is fixed debt repayment rather than profit-sharing, with zero bounce fees on slow days.`;
+  }
+  if (/fraud|circular|transaction check/.test(lowerQuestion)) {
+    return `Aggregates show ${metrics.unique_payers} distinct hashed payers (${metrics.unique_payer_ratio_percent}% of QR inflow records) and ${metrics.consistency_percent}% inflow-day consistency. These figures do not confirm fraud or circular-transaction checks; they only describe aggregated payer patterns.`;
   }
 
-  return `The 30-day daily QR average is ${formatRupees(stats.baseline_daily_avg)}, the current 7-day average is ${formatRupees(stats.current_daily_avg)}, and net cashflow is ${formatRupees(stats.net_surplus)}. The suggested loan amount is ${formatRupees(stats.suggested_loan)}; this data alone cannot verify other details.`;
+  return `The 30-day QR daily average is ${formatRupees(metrics.qr_30d_daily_avg)}, consistency is ${metrics.consistency_percent}%, and there are ${metrics.unique_payers} unique payers. The Safe Loan Cap is ${formatRupees(metrics.safe_loan_cap)} and the fixed total is ${formatRupees(metrics.fixed_total)}.`;
+}
+
+function isConciseAnswer(answer: string): boolean {
+  const sentences = answer.match(/[.!?](?:\s|$)/g)?.length ?? 0;
+  return sentences >= 2 && sentences <= 3;
 }
 
 function getPrompt(mode: Mode, language: Language): string {
@@ -356,7 +386,7 @@ function getPrompt(mode: Mode, language: Language): string {
     case "nudge":
       return `Concise fintech assistant for small Indian merchants. Use ONLY provided JSON numbers. Write 2 short plain-language sentences explaining the cash-flow dip or upcoming supplier bill and the suggested P2P loan with flexible 10% daily QR repayment (fixed total, no bounce fees). Language: ${language} (en/hi/mr).`;
     case "qa":
-      return 'Answer lender questions about a single verified merchant using ONLY provided JSON metrics. Rules: max 3 sentences, cite exact ₹ figures, show math if simulating a drop, state "not guaranteed" if asked about returns. If data is missing, say so plainly.';
+      return `Answer a lender question using ONLY the provided aggregated JSON metrics. Write exactly 2 or 3 concise sentences, cite exact figures from the JSON, show arithmetic for scenarios, and never invent a forecast or claim fraud checks that the metrics cannot prove. State that returns are not guaranteed if asked about returns. Language: ${language} (en/hi/mr).`;
     case "tts":
       return `Convert the input summary into a warm, clear spoken script (max 45 words, no symbols/markdown/URLs, write ₹ amounts naturally for speech) in ${language}-IN (en-IN / hi-IN / mr-IN).`;
   }
@@ -367,12 +397,16 @@ function makeFallback(
   stats: MerchantStats | null,
   body: RequestBody,
   language: Language,
+  qaMetrics: QAGroundedMetrics | null,
 ): RiskCard | string {
   if (mode === "tts") return String(body.text).trim();
+  if (mode === "qa" && qaMetrics) {
+    return fallbackAnswer(qaMetrics, String(body.question));
+  }
   if (!stats) throw new Error("Stats are required for this fallback.");
   if (mode === "risk_card") return fallbackRiskCard(stats);
   if (mode === "nudge") return fallbackNudge(stats, language);
-  return fallbackAnswer(stats, String(body.question));
+  throw new Error("Q&A metrics are required for this fallback.");
 }
 
 async function generateWithOpenAI(
@@ -447,6 +481,74 @@ async function resolveMerchantId(
   return loan.borrower_id;
 }
 
+async function fetchLoanTerms(
+  supabase: ReturnType<typeof createClient>,
+  loanId: string,
+): Promise<LoanTerms> {
+  const { data, error } = await supabase
+    .from("loan_requests")
+    .select("requested_amount, fee_amount, total_repayable")
+    .eq("id", loanId)
+    .maybeSingle();
+  if (error) throw new Error(`Could not load fixed loan terms: ${error.message}`);
+  if (!data) throw new Error("Loan not found.");
+  return {
+    requested_amount: Number(data.requested_amount) || 0,
+    fee_amount: Number(data.fee_amount) || 0,
+    total_repayable: Number(data.total_repayable) || 0,
+  };
+}
+
+function makeQAGroundedMetrics(
+  stats: MerchantStats,
+  loan: LoanTerms,
+): QAGroundedMetrics {
+  return {
+    qr_30d_daily_avg: stats.baseline_daily_avg,
+    qr_7d_daily_avg: stats.current_daily_avg,
+    consistency_percent: roundMoney(stats.consistency_score * 100),
+    unique_payers: stats.unique_payer_count,
+    unique_payer_ratio_percent: roundMoney(stats.unique_payer_ratio * 100),
+    safe_loan_cap: stats.safe_loan_cap,
+    fixed_total: loan.total_repayable,
+    principal: loan.requested_amount,
+    agreed_fee: loan.fee_amount,
+    net_surplus: stats.net_surplus,
+  };
+}
+
+function requiredQAMetricValues(metrics: QAGroundedMetrics, question: string): string[] {
+  const lowerQuestion = question.toLowerCase();
+  if (/fraud|circular|transaction check/.test(lowerQuestion)) {
+    return [String(metrics.unique_payers), `${metrics.consistency_percent}%`];
+  }
+  if (/safe loan cap|conservative|cap/.test(lowerQuestion)) {
+    return [
+      formatRupees(metrics.net_surplus),
+      formatRupees(metrics.safe_loan_cap),
+      formatRupees(metrics.fixed_total),
+    ];
+  }
+  if (/shield|slow.day|repayment/.test(lowerQuestion)) {
+    return [
+      formatRupees(metrics.qr_7d_daily_avg),
+      formatRupees(metrics.fixed_total),
+    ];
+  }
+  if (/\d+(?:\.\d+)?\s*%/.test(lowerQuestion) && /drop|fall|decreas|slow/.test(lowerQuestion)) {
+    return [
+      formatRupees(metrics.qr_7d_daily_avg),
+      formatRupees(metrics.fixed_total),
+    ];
+  }
+  return [
+    formatRupees(metrics.qr_30d_daily_avg),
+    formatRupees(metrics.safe_loan_cap),
+    formatRupees(metrics.fixed_total),
+    String(metrics.unique_payers),
+  ];
+}
+
 Deno.serve(async (request: Request): Promise<Response> => {
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: corsHeaders });
@@ -474,12 +576,18 @@ Deno.serve(async (request: Request): Promise<Response> => {
   if (mode === "qa" && (typeof body.question !== "string" || !body.question.trim())) {
     return jsonResponse({ error: "question is required for qa mode." }, 400);
   }
+  if (mode === "qa" && typeof body.loan_id !== "string") {
+    return jsonResponse({ error: "loan_id is required for qa mode." }, 400);
+  }
   if (mode === "tts" && (typeof body.text !== "string" || !body.text.trim())) {
     return jsonResponse({ error: "text is required for tts mode." }, 400);
   }
 
   const language = getLanguage(body.lang);
   let stats: MerchantStats | null = null;
+  let qaMetrics: QAGroundedMetrics | null = null;
+  let qaPayload: { metrics: QAGroundedMetrics; question: string } | null = null;
+  let llmUsed = false;
 
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
@@ -542,12 +650,20 @@ Deno.serve(async (request: Request): Promise<Response> => {
       }
 
       stats = await calculateStats(supabase, merchantId);
+      if (mode === "qa") {
+        const terms = await fetchLoanTerms(supabase, String(body.loan_id));
+        qaMetrics = makeQAGroundedMetrics(stats, terms);
+        qaPayload = {
+          metrics: qaMetrics,
+          question: String(body.question).trim(),
+        };
+      }
     }
 
     const apiKey = Deno.env.get("OPENAI_API_KEY");
     let result: RiskCard | string;
     if (!apiKey) {
-      result = makeFallback(mode, stats, body, language);
+      result = makeFallback(mode, stats, body, language, qaMetrics);
     } else {
       let userMessage: string;
       if (mode === "risk_card") {
@@ -561,8 +677,8 @@ Deno.serve(async (request: Request): Promise<Response> => {
           currentBalance: stats.current_balance,
           suggestedLoan: stats.suggested_loan,
         });
-      } else if (mode === "qa" && stats) {
-        userMessage = `Metrics=${JSON.stringify(stats)} | Question=${String(body.question).trim()}`;
+      } else if (mode === "qa" && qaPayload) {
+        userMessage = JSON.stringify(qaPayload);
       } else {
         userMessage = String(body.text).trim();
       }
@@ -581,15 +697,33 @@ Deno.serve(async (request: Request): Promise<Response> => {
           }
           result = parsed;
         } else {
+          if (mode === "qa") {
+            const exactValues = qaMetrics
+              ? requiredQAMetricValues(qaMetrics, String(body.question))
+              : [];
+            if (
+              !isConciseAnswer(generated) ||
+              !exactValues.every((value) => generated.includes(value))
+            ) {
+              throw new Error("OpenAI Q&A response was not concise and grounded in exact metrics.");
+            }
+          }
           result = generated;
         }
+        llmUsed = mode === "qa";
       } catch (error) {
         console.error("OpenAI generation failed; using deterministic fallback.", error);
-        result = makeFallback(mode, stats, body, language);
+        result = makeFallback(mode, stats, body, language, qaMetrics);
       }
     }
 
-    return jsonResponse({ mode, merchant_id: merchantId, stats, result });
+    return jsonResponse({
+      mode,
+      merchant_id: merchantId,
+      stats,
+      result,
+      ...(mode === "qa" ? { grounded_payload: qaPayload, llm_used: llmUsed } : {}),
+    });
   } catch (error) {
     console.error("Paytm Setu AI function failed.", error);
     return jsonResponse({ error: "Could not process the request." }, 500);
