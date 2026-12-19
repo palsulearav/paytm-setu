@@ -143,6 +143,12 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .demo-local-note { position: absolute; top: 13px; right: 13px; display: flex; align-items: center; gap: 4px; color: #9aa8b7; font-size: 8px; }
 
 .repayment-panel { padding: 20px 21px 14px; }
+.repayment-heading { display: flex; align-items: center; justify-content: space-between; gap: 15px; }
+.repayment-heading h2 { margin: 5px 0 4px; color: #1b3552; font-size: 17px; font-weight: 760; letter-spacing: -.025em; }
+.repayment-heading p { margin: 0; color: #7d8b9b; font-size: 11px; }
+.repayment-regulatory-note { display: flex; align-items: center; gap: 9px; margin: 16px 0; padding: 12px 14px; border: 1px solid #ccebf5; border-radius: 9px; background: #eaf8fd; color: #064d71; font-size: 11px; line-height: 1.5; }
+.repayment-regulatory-note svg { flex: 0 0 auto; color: #008ab8; }
+.repayment-regulatory-note b { font-weight: 800; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 15px; }
 .section-heading h2 { margin: 5px 0 4px; color: #1b3552; font-size: 17px; font-weight: 760; letter-spacing: -.025em; }
 .section-heading p { margin: 0; color: #7d8b9b; font-size: 11px; }
@@ -444,6 +450,17 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .merchant-loan-meta { display: flex; flex-wrap: wrap; gap: 5px 13px; }
 .merchant-loan-meta span, .pledged-loan-details > span { color: #8896a5; font-size: 8px; }
 .merchant-loan-meta b { color: #4a6078; font-weight: 750; }
+.merchant-repayment-control { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 9px; }
+.merchant-repayment-control > span { color: #8190a0; font-size: 8px; font-weight: 750; }
+.merchant-repayment-control .repayment-toggle { flex-wrap: wrap; padding: 3px; }
+.merchant-repayment-control .repayment-toggle button { padding: 6px 8px; font-size: 8px; }
+.merchant-repayment-control .repayment-toggle button:disabled { cursor: wait; opacity: .65; }
+.loan-progress { display: grid; gap: 6px; margin-top: 10px; }
+.loan-progress-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 10px; }
+.loan-progress-heading b { color: #284565; font-size: 9px; }
+.loan-progress-heading span, .loan-progress small { color: #8290a1; font-size: 8px; }
+.loan-progress-track { overflow: hidden; height: 7px; border-radius: 99px; background: #eaf0f5; }
+.loan-progress-track > span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg,#002e6e,#00baf2); }
 .merchant-loan-listen { flex: 0 0 auto; }
 .merchant-loan-empty, .pledged-empty { display: flex; min-height: 150px; flex-direction: column; align-items: center; justify-content: center; gap: 7px; padding: 20px; border: 1px dashed #d5e0e9; border-radius: 12px; background: #fff; color: #8a9aaa; text-align: center; }
 .merchant-loan-empty svg, .pledged-empty svg { color: #2784a6; }
@@ -452,6 +469,43 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .pledged-summary { background: linear-gradient(110deg,#eef8ff,#fbfdff 72%); }
 .pledged-summary-metrics { gap: 22px; }
 .pledged-summary-metrics b { font-size: 16px; }
+.daily-qr-simulator { display: grid; gap: 15px; }
+.simulator-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.simulator-heading h3 { margin: 0; color: #1b3552; font-size: 13px; font-weight: 780; }
+.simulator-heading p { margin: 4px 0 0; color: #8290a1; font-size: 9px; }
+.simulator-loan-select { display: flex; align-items: center; gap: 7px; color: #78899b; font-size: 9px; }
+.simulator-loan-select select { max-width: 240px; padding: 7px 9px; border: 1px solid #dfe7ee; border-radius: 7px; background: white; color: #29415e; font-size: 9px; }
+.simulator-fixed-total { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 9px 11px; border-radius: 8px; background: #f5f9fc; color: #7e8da0; font-size: 9px; }
+.simulator-fixed-total b { color: #16466e; font-size: 10px; text-align: right; }
+.sales-slider { display: grid; gap: 7px; }
+.sales-slider-label { display: flex; align-items: center; justify-content: space-between; }
+.sales-slider-label label { color: #405a74; font-size: 10px; font-weight: 750; }
+.sales-slider-label output { color: #006da6; font-size: 14px; font-weight: 800; }
+.sales-slider input { width: 100%; height: 6px; accent-color: #00a9df; cursor: pointer; }
+.sales-slider-bounds { display: flex; justify-content: space-between; color: #98a4b1; font-size: 8px; }
+.sales-presets { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 7px; }
+.sales-presets button { display: flex; min-width: 0; flex-direction: column; gap: 3px; padding: 8px 9px; border: 1px solid #e4ebf1; border-radius: 8px; background: #fff; color: #8290a1; text-align: left; }
+.sales-presets button b { color: #435d76; font-size: 9px; }
+.sales-presets button span { font-size: 8px; }
+.sales-presets button.sales-preset-active { border-color: #83d8ed; background: #eefaff; }
+.sales-presets button.sales-preset-active b { color: #006d9e; }
+.simulator-comparison { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+.simulator-result { display: grid; min-width: 0; gap: 10px; padding: 12px; border: 1px solid #e4ebf1; border-radius: 9px; background: #fff; }
+.simulator-result-fixed { background: #fffaf3; }
+.simulator-result-shield { border-color: #ccefe2; background: #f5fcf8; }
+.simulator-result-title { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px; }
+.simulator-result-title h4 { margin: 0; color: #24425e; font-size: 10px; font-weight: 800; }
+.simulator-result-title span { color: #8997a6; font-size: 8px; }
+.simulator-result dl { display: grid; gap: 7px; margin: 0; }
+.simulator-result dl div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.simulator-result dt { color: #8290a1; font-size: 8px; }
+.simulator-result dd { margin: 0; color: #234563; font-size: 11px; font-weight: 800; text-align: right; }
+.simulator-result-shield dd { color: #087c5a; }
+.simulator-outcome { display: inline-flex; justify-self: start; padding: 5px 7px; border-radius: 6px; background: #e8f7ef; color: #18764f; font-size: 8px; font-weight: 750; line-height: 1.35; }
+.simulator-outcome-risk { background: #fff1e9; color: #b26125; }
+.simulator-cap-formula { display: flex; align-items: center; gap: 7px; margin: 0; padding: 9px 11px; border-radius: 7px; background: #edf8fc; color: #075276; font-size: 10px; font-weight: 750; }
+.simulator-cap-formula svg { flex: 0 0 auto; color: #008ab8; }
+.simulator-listen { justify-self: end; }
 .pledged-kpi-grid { display: grid; flex: 1 1 58%; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px; }
 .pledged-kpi-card { display: flex; min-width: 0; flex-direction: column; gap: 4px; padding: 10px 11px; border: 1px solid #e2edf5; border-radius: 9px; background: rgba(255,255,255,.82); }
 .pledged-kpi-card b { overflow: hidden; color: #086c9c; font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
@@ -588,6 +642,8 @@ button:disabled { cursor: not-allowed; opacity: .58; }
   .demo-local-note { top: 11px; right: 10px; font-size: 7px; }
   .repayment-panel { padding: 15px 12px 12px; }
   .repayment-heading { align-items: flex-start; flex-direction: column; }
+  .repayment-heading h2 { font-size: 15px; }
+  .repayment-regulatory-note { align-items: flex-start; margin: 12px 0; padding: 10px; font-size: 9px; }
   .section-heading h2 { font-size: 15px; }
   .repayment-toggle { width: 100%; }
   .repayment-toggle button { flex: 1; padding: 8px 3px; font-size: 9px; }
@@ -596,6 +652,19 @@ button:disabled { cursor: not-allowed; opacity: .58; }
   .repayment-bottom { flex-wrap: wrap; gap: 7px 15px; }
   .repayment-note { order: 2; flex: 0 0 100%; flex-wrap: wrap; }
   .repayment-bottom .listen-button { margin-left: auto; }
+  .simulator-heading { align-items: flex-start; flex-direction: column; }
+  .simulator-loan-select { width: 100%; align-items: flex-start; flex-direction: column; }
+  .simulator-loan-select select { width: 100%; max-width: none; }
+  .simulator-fixed-total { align-items: flex-start; flex-direction: column; }
+  .simulator-fixed-total b { text-align: left; }
+  .sales-presets { gap: 5px; }
+  .sales-presets button { padding: 7px 6px; }
+  .sales-presets button b { font-size: 8px; }
+  .simulator-comparison { grid-template-columns: 1fr; }
+  .simulator-cap-formula { align-items: flex-start; font-size: 9px; line-height: 1.5; }
+  .merchant-repayment-control { align-items: flex-start; flex-direction: column; }
+  .merchant-repayment-control .repayment-toggle { width: 100%; }
+  .merchant-repayment-control .repayment-toggle button { flex: 1 1 45%; font-size: 8px; white-space: normal; }
   .compliance-strip { gap: 7px; padding: 10px; font-size: 9px; }
   .compliance-strip > span:first-of-type { flex: 1; }
   .compliance-divider { display: none; }

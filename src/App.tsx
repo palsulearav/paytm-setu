@@ -248,7 +248,6 @@ function App() {
         }
       : null,
   );
-  const [repaymentMode, setRepaymentMode] = useState<"fixed" | "sales">("sales");
   const [questions, setQuestions] = useState<Record<string, string>>({});
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<BusyAction>(null);
@@ -713,6 +712,49 @@ function App() {
     }
   }
 
+  async function handleRepaymentMode(
+    loan: LoanRequest,
+    repaymentMode: LoanRequest["repayment_mode"],
+  ): Promise<void> {
+    setBusy(`mode-${loan.id}`);
+    try {
+      if (source === "live" && supabase) {
+        const { data, error } = await supabase
+          .from("loan_requests")
+          .update({ repayment_mode: repaymentMode })
+          .eq("id", loan.id)
+          .select("id")
+          .maybeSingle();
+        if (error) throw error;
+        if (!data) throw new Error("Loan was not found for the repayment mode update.");
+      }
+      setLoans((current) =>
+        current.map((item) =>
+          item.id === loan.id ? { ...item, repayment_mode: repaymentMode } : item,
+        ),
+      );
+      setToast({
+        message: source === "live" && supabase
+          ? "Repayment mode saved."
+          : "Repayment mode updated locally for this session.",
+        kind: source === "live" && supabase ? "success" : "info",
+      });
+    } catch (error) {
+      console.error("Could not save repayment mode; keeping the change locally.", error);
+      setLoans((current) =>
+        current.map((item) =>
+          item.id === loan.id ? { ...item, repayment_mode: repaymentMode } : item,
+        ),
+      );
+      setToast({
+        message: "Repayment mode updated locally, but could not be saved to Supabase.",
+        kind: "info",
+      });
+    } finally {
+      setBusy((current) => current === `mode-${loan.id}` ? null : current);
+    }
+  }
+
   async function handlePledgeLoan(loan: LoanRequest): Promise<boolean> {
     if (!session || session.role !== "lender" || loan.status !== "open") return false;
     setBusy(`loan-${loan.id}`);
@@ -1072,8 +1114,8 @@ function App() {
           <MerchantLoansView
             loans={loans}
             merchantId={merchant.id}
-            repaymentMode={repaymentMode}
-            onRepaymentMode={setRepaymentMode}
+            busy={busy}
+            onRepaymentMode={(loan, mode) => void handleRepaymentMode(loan, mode)}
             onSpeak={speakSummary}
           />
         )}
@@ -1378,14 +1420,14 @@ function MerchantView({
 function MerchantLoansView({
   loans,
   merchantId,
-  repaymentMode,
+  busy,
   onRepaymentMode,
   onSpeak,
 }: {
   loans: LoanRequest[];
   merchantId: string;
-  repaymentMode: "fixed" | "sales";
-  onRepaymentMode: (mode: "fixed" | "sales") => void;
+  busy: BusyAction;
+  onRepaymentMode: (loan: LoanRequest, mode: LoanRequest["repayment_mode"]) => void;
   onSpeak: (text: string) => Promise<void>;
 }) {
   const merchantLoans = loans.filter(
@@ -1429,9 +1471,50 @@ function MerchantLoansView({
                   <span>Principal <b>{formatRupees(loan.requested_amount)}</b></span>
                   <span>Agreed fee <b>{formatRupees(loan.fee_amount)}</b></span>
                   <span>Fixed total <b>{formatRupees(loan.total_repayable)}</b></span>
-                  <span>Repayment <b>{loan.repayment_mode === "sales_linked" ? "Sales-linked 10%" : "Fixed EMI"}</b></span>
                 </div>
                 <LifecycleStepper status={loan.status} />
+                <div className="merchant-repayment-control">
+                  <span>Repayment mode</span>
+                  <div className="repayment-toggle" role="group" aria-label={`Repayment mode for ${card.headline}`}>
+                    <button
+                      type="button"
+                      className={loan.repayment_mode === "fixed_emi" ? "repayment-toggle-active" : ""}
+                      onClick={() => onRepaymentMode(loan, "fixed_emi")}
+                      disabled={busy === `mode-${loan.id}`}
+                      aria-pressed={loan.repayment_mode === "fixed_emi"}
+                    >
+                      Fixed Daily EMI
+                    </button>
+                    <button
+                      type="button"
+                      className={loan.repayment_mode === "sales_linked" ? "repayment-toggle-active" : ""}
+                      onClick={() => onRepaymentMode(loan, "sales_linked")}
+                      disabled={busy === `mode-${loan.id}`}
+                      aria-pressed={loan.repayment_mode === "sales_linked"}
+                    >
+                      Slow-Day Shield (10% of Daily QR)
+                    </button>
+                  </div>
+                </div>
+                {["matched", "disbursed", "repaying", "overdue"].includes(loan.status) && (
+                  <div className="loan-progress">
+                    <div className="loan-progress-heading">
+                      <b>Repayment progress</b>
+                      <span>₹0 paid · {formatRupees(loan.total_repayable)} remaining</span>
+                    </div>
+                    <div
+                      className="loan-progress-track"
+                      role="progressbar"
+                      aria-label="Loan repayment progress"
+                      aria-valuemin={0}
+                      aria-valuemax={Number(loan.total_repayable)}
+                      aria-valuenow={0}
+                    >
+                      <span style={{ width: "0%" }} />
+                    </div>
+                    <small>Out of {formatRupees(loan.total_repayable)} fixed total (Principal + Agreed Fee). Repayment history is not available in this portal view.</small>
+                  </div>
+                )}
               </div>
               <button
                 className="listen-button merchant-loan-listen"
@@ -1451,55 +1534,20 @@ function MerchantLoansView({
       </section>
 
       <section className="panel repayment-panel">
-        <div className="section-heading repayment-heading">
+        <div className="repayment-heading">
           <div>
             <span className="section-kicker">SLOW-DAY SHIELD</span>
             <h2>One fixed total. A pace that flexes with sales.</h2>
-            <p>Principal {formatRupees(1000)} + agreed fee {formatRupees(100)} = <b>{formatRupees(1100)} total repayment</b>.</p>
-          </div>
-          <div className="repayment-toggle" role="tablist" aria-label="Repayment comparison">
-            <button
-              className={repaymentMode === "fixed" ? "repayment-toggle-active" : ""}
-              onClick={() => onRepaymentMode("fixed")}
-              role="tab"
-              aria-selected={repaymentMode === "fixed"}
-            >
-              Fixed Daily EMI
-            </button>
-            <button
-              className={repaymentMode === "sales" ? "repayment-toggle-active" : ""}
-              onClick={() => onRepaymentMode("sales")}
-              role="tab"
-              aria-selected={repaymentMode === "sales"}
-            >
-              Sales-linked · 10%
-            </button>
+            <p>Daily QR repayments adapt to sales; the agreed principal and fee never change.</p>
           </div>
         </div>
 
-        <div className={`repayment-explainer ${repaymentMode === "sales" ? "repayment-sales" : "repayment-fixed"}`}>
-          {repaymentMode === "sales" ? <ShieldCheck size={17} /> : <CircleAlert size={17} />}
-          <span>
-            {repaymentMode === "sales"
-              ? <><b>Fixed debt obligation — NOT profit-sharing.</b> Daily deduction is the smaller of 10% of QR sales or the remaining balance. Zero bounce fees; never over-deducts.</>
-              : <><b>Fixed EMI comparison.</b> A rigid daily amount is due even on a slow-sales day; a missed amount may create bounce-fee risk.</>}
-          </span>
+        <div className="repayment-regulatory-note">
+          <ShieldCheck size={18} />
+          <b>Fixed debt obligation, NOT profit-sharing. Principal + Agreed Fee is fixed upfront — zero bounce fees on slow or rainy days.</b>
         </div>
 
-        <RepaymentTable mode={repaymentMode} />
-        <div className="repayment-bottom">
-          <div className="repayment-total">
-            <span>Fixed total due</span>
-            <b>{formatRupees(1100)}</b>
-          </div>
-          <div className="repayment-note"><LockKeyhole size={14} /> No profit share <i /> No over-deduction <i /> No bounce fees on sales-linked mode</div>
-          <button
-            className="listen-button"
-            onClick={() => void onSpeak("A one thousand rupee principal and one hundred rupee agreed fee make a fixed total repayment of eleven hundred rupees. Sales-linked repayment is ten percent of daily QR sales and never more than the remaining balance.")}
-          >
-            <Headphones size={15} /> Listen
-          </button>
-        </div>
+        <DailyQrSimulator loans={merchantLoans} onSpeak={onSpeak} />
       </section>
 
       <div className="compliance-strip">
@@ -1514,43 +1562,118 @@ function MerchantLoansView({
   );
 }
 
-function RepaymentTable({ mode }: { mode: "fixed" | "sales" }) {
-  const scenarios = [
-    { day: "Slow / rainy day", sales: 300, flexible: 30, fixed: 110, remainingFlexible: 1070, remainingFixed: 990, note: "Zero bounce fee" },
-    { day: "Strong sales day", sales: 10_000, flexible: 1000, fixed: 110, remainingFlexible: 100, remainingFixed: 880, note: "₹100 left · Day 2" },
-    { day: "Huge sales day", sales: 11_000, salesDisplay: "₹11,000+", flexible: 1100, fixed: 110, remainingFlexible: 0, remainingFixed: 770, note: "Closes early · no over-deduction" },
-  ];
+function DailyQrSimulator({
+  loans,
+  onSpeak,
+}: {
+  loans: LoanRequest[];
+  onSpeak: (text: string) => Promise<void>;
+}) {
+  const [dailySales, setDailySales] = useState(300);
+  const [selectedLoanId, setSelectedLoanId] = useState("auto");
+  const activeLoans = loans.filter((loan) =>
+    ["matched", "disbursed", "repaying", "overdue"].includes(loan.status),
+  );
+  const selectedLoan = selectedLoanId === "example"
+    ? undefined
+    : activeLoans.find((loan) => loan.id === selectedLoanId) ?? activeLoans[0];
+  const principal = selectedLoan ? Number(selectedLoan.requested_amount) : 1000;
+  const fee = selectedLoan ? Number(selectedLoan.fee_amount) : 100;
+  const fixedTotal = selectedLoan ? Number(selectedLoan.total_repayable) : 1100;
+  const fixedDailyEmi = Math.min(fixedTotal, Math.round(fixedTotal / (selectedLoan?.tenure_days ?? 10)));
+  const salesLinkedDeduction = Math.min(dailySales * 0.1, fixedTotal);
+  const salesLinkedRemaining = fixedTotal - salesLinkedDeduction;
+  const fixedRemaining = Math.max(0, fixedTotal - fixedDailyEmi);
+  const salesBadge = salesLinkedRemaining === 0
+    ? "Closes early — capped at total"
+    : salesLinkedDeduction < fixedDailyEmi
+      ? "Zero bounce fee"
+      : dailySales === 10_000 && fixedTotal === 1100
+        ? `${formatRupees(salesLinkedRemaining)} left for Day 2`
+      : "Remaining balance carried forward";
 
   return (
-    <div className="table-scroll">
-      <table className="repayment-table">
-        <thead>
-          <tr>
-            <th>Day type</th>
-            <th>Daily QR sales</th>
-            <th>{mode === "sales" ? "10% sales-linked" : "Fixed EMI"}</th>
-            <th>Balance after payment</th>
-            <th>Outcome</th>
-          </tr>
-        </thead>
-        <tbody>
-          {scenarios.map((scenario) => {
-            const deduction = mode === "sales" ? scenario.flexible : scenario.fixed;
-            const remaining = mode === "sales"
-              ? scenario.remainingFlexible
-              : scenario.remainingFixed;
-            return (
-              <tr key={scenario.day}>
-                <td><span className={`scenario-dot scenario-${mode}`} />{scenario.day}</td>
-                <td>{scenario.salesDisplay ?? formatRupees(scenario.sales)}</td>
-                <td className={mode === "sales" ? "table-green" : ""}>{formatRupees(deduction)}</td>
-                <td>{formatRupees(remaining)}</td>
-                <td><span className={`table-outcome ${mode === "sales" ? "outcome-good" : "outcome-caution"}`}>{mode === "sales" ? scenario.note : "Rigid amount due"}</span></td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+    <div className="daily-qr-simulator">
+      <div className="simulator-heading">
+        <div>
+          <h3>Daily QR Sales Simulator</h3>
+          <p>Preview one day's repayment against the fixed amount owed.</p>
+        </div>
+        <label className="simulator-loan-select">
+          <span>Preview for</span>
+          <select value={selectedLoanId} onChange={(event) => setSelectedLoanId(event.target.value)}>
+            <option value="auto">
+              {activeLoans.length > 0
+                ? `Active loan${activeLoans.length === 1 ? "" : " (first)"}`
+                : "Pitch-deck example (no active loan)"}
+            </option>
+            {activeLoans.map((loan) => (
+              <option value={loan.id} key={loan.id}>
+                {mockRiskCard(loan).headline} · {formatRupees(loan.total_repayable)}
+              </option>
+            ))}
+            <option value="example">Pitch-deck example · {formatRupees(1100)}</option>
+          </select>
+        </label>
+      </div>
+      <div className="simulator-fixed-total">
+        <span>Fixed total preview</span>
+        <b>{formatRupees(principal)} principal + {formatRupees(fee)} fee = {formatRupees(fixedTotal)}</b>
+      </div>
+      <div className="sales-slider">
+        <div className="sales-slider-label">
+          <label htmlFor="daily-qr-sales">Daily QR Sales</label>
+          <output htmlFor="daily-qr-sales">{formatRupees(dailySales)}</output>
+        </div>
+        <input
+          id="daily-qr-sales"
+          type="range"
+          min="0"
+          max="15000"
+          step="100"
+          value={dailySales}
+          onChange={(event) => setDailySales(Number(event.target.value))}
+        />
+        <div className="sales-slider-bounds"><span>₹0</span><span>₹15,000</span></div>
+        <div className="sales-presets" aria-label="Daily QR sales presets">
+          <button type="button" className={dailySales === 300 ? "sales-preset-active" : ""} onClick={() => setDailySales(300)}>
+            <b>Slow / Rainy Day</b><span>₹300</span>
+          </button>
+          <button type="button" className={dailySales === 10_000 ? "sales-preset-active" : ""} onClick={() => setDailySales(10_000)}>
+            <b>Strong Day</b><span>₹10,000</span>
+          </button>
+          <button type="button" className={dailySales >= 11_000 ? "sales-preset-active" : ""} onClick={() => setDailySales(11_000)}>
+            <b>Huge Day</b><span>₹11,000+</span>
+          </button>
+        </div>
+      </div>
+      <div className="simulator-comparison">
+        <article className="simulator-result simulator-result-fixed">
+          <div className="simulator-result-title"><h4>Fixed Daily EMI</h4><span>Same amount each day</span></div>
+          <dl>
+            <div><dt>Today's EMI</dt><dd>{formatRupees(fixedDailyEmi)}</dd></div>
+            <div><dt>Balance after payment</dt><dd>{formatRupees(fixedRemaining)}</dd></div>
+          </dl>
+          <span className={`simulator-outcome ${dailySales < fixedDailyEmi ? "simulator-outcome-risk" : ""}`}>
+            {dailySales < fixedDailyEmi ? "Bounce-fee risk — sales below EMI" : "EMI due regardless of sales"}
+          </span>
+        </article>
+        <article className="simulator-result simulator-result-shield">
+          <div className="simulator-result-title"><h4>Slow-Day Shield (10% QR)</h4><span>Sales-linked, balance-capped</span></div>
+          <dl>
+            <div><dt>Deducted today</dt><dd>{formatRupees(salesLinkedDeduction)}</dd></div>
+            <div><dt>Remaining balance</dt><dd>{formatRupees(salesLinkedRemaining)}</dd></div>
+          </dl>
+          <span className="simulator-outcome">{salesBadge}</span>
+        </article>
+      </div>
+      <p className="simulator-cap-formula"><ShieldCheck size={15} /> Daily Deduction = min(0.10 × Daily QR, Remaining Balance) — no over-deduction.</p>
+      <button
+        className="listen-button simulator-listen"
+        onClick={() => void onSpeak(`The fixed total is ${formatRupees(fixedTotal)}. At ${formatRupees(dailySales)} in daily QR sales, the Slow-Day Shield deducts ${formatRupees(salesLinkedDeduction)} and leaves ${formatRupees(salesLinkedRemaining)} remaining. The deduction is capped at the remaining balance.`)}
+      >
+        <Headphones size={15} /> Listen to comparison
+      </button>
     </div>
   );
 }
