@@ -8,7 +8,6 @@ import {
   BellRing,
   Check,
   CheckCircle2,
-  ChevronDown,
   CircleAlert,
   Clock3,
   Handshake,
@@ -52,6 +51,14 @@ import {
   type AuthSession,
 } from "./lib/auth";
 import { hasSupabaseConfig, supabase } from "./lib/supabase";
+import {
+  getActivePlaybackId,
+  isSpeaking,
+  speak,
+  stop,
+  subscribeToVoice,
+  supportsSpeechSynthesis,
+} from "./lib/voice";
 import type {
   CashflowEntry,
   ConsentRecord,
@@ -80,12 +87,28 @@ interface ToastState {
 interface QAGrounding {
   json: string;
   sentToLlm: boolean;
+  metrics: QAMetricsSnapshot | null;
 }
 
-const LANGUAGES: { id: Language; label: string; speech: string }[] = [
-  { id: "en", label: "English", speech: "en-IN" },
-  { id: "hi", label: "हिन्दी", speech: "hi-IN" },
-  { id: "mr", label: "मराठी", speech: "mr-IN" },
+interface QAMetricsSnapshot {
+  qr_30d_daily_avg: number;
+  qr_7d_daily_avg: number;
+  consistency_percent: number;
+  unique_payers: number;
+  unique_payer_ratio_percent: number;
+  safe_loan_cap: number;
+  fixed_total: number;
+  principal: number;
+  agreed_fee: number;
+  net_surplus: number;
+}
+
+const LANGUAGE_STORAGE_KEY = "paytm-setu-language";
+
+const LANGUAGES: { id: Language; label: string }[] = [
+  { id: "en", label: "English" },
+  { id: "hi", label: "हिन्दी" },
+  { id: "mr", label: "मराठी" },
 ];
 
 const STATUS_FLOW: Partial<Record<LoanStatus, LoanStatus>> = {
@@ -102,6 +125,19 @@ const QUESTION_STARTERS = [
 
 const MOCK_INITIAL_ENTRIES = makeMockEntries();
 const MOCK_INITIAL_METRICS = calculateMerchantMetrics(MOCK_INITIAL_ENTRIES);
+
+function parseLanguage(value: string | null): Language | null {
+  return value === "en" || value === "hi" || value === "mr" ? value : null;
+}
+
+function readLanguagePreference(): Language {
+  if (typeof window === "undefined") return "en";
+  try {
+    return parseLanguage(window.localStorage.getItem(LANGUAGE_STORAGE_KEY)) ?? "en";
+  } catch {
+    return "en";
+  }
+}
 
 function localNudge(metrics: MerchantMetrics, language: Language): string {
   const salesTrend = metrics.cashflowDipPct !== null && metrics.cashflowDipPct < 0
@@ -123,6 +159,132 @@ function localNudge(metrics: MerchantMetrics, language: Language): string {
     ? `A supplier bill of about ${formatRupees(metrics.upcomingBill.amount)} is expected in ${metrics.upcomingBill.days_until_due} days.`
     : `QR inflows ${salesTrend} against the 30-day daily average.`;
   return `${reason} A P2P loan of up to ${formatRupees(metrics.suggestedLoan)} is suggested, with a fixed total and flexible repayment of 10% of daily QR sales, with zero bounce fees.`;
+}
+
+function localizedNudgeScript(metrics: MerchantMetrics, language: Language): string {
+  const movement = metrics.cashflowDipPct === null
+    ? null
+    : Math.abs(metrics.cashflowDipPct).toFixed(1);
+  const trend = metrics.cashflowDipPct === null
+    ? ""
+    : language === "hi"
+      ? ` पिछले 30 दिनों के आधार पर यह ${movement}% ${metrics.cashflowDipPct >= 0 ? "कम" : "ज़्यादा"} है।`
+      : language === "mr"
+        ? ` मागील 30 दिवसांच्या तुलनेत हे ${movement}% ${metrics.cashflowDipPct >= 0 ? "कमी" : "जास्त"} आहे.`
+        : ` That is ${movement}% ${metrics.cashflowDipPct >= 0 ? "below" : "above"} the 30-day average.`;
+  const bill = metrics.upcomingBill;
+  if (language === "hi") {
+    const billText = bill
+      ? ` लगभग ${bill.days_until_due} दिनों में ${formatRupees(bill.amount)} का सप्लायर बिल भी अपेक्षित है।`
+      : "";
+    return `पिछले 7 दिनों का दैनिक QR औसत ${formatRupees(metrics.currentDailyAvg)} है.${trend}${billText} ${formatRupees(metrics.suggestedLoan)} तक का शॉर्टफॉल ऋण सुझाया गया है; मूलधन और सहमत शुल्क पहले से तय होंगे, और Slow-Day Shield दैनिक QR का 10% लेता है तथा धीमे दिनों पर कोई बाउंस शुल्क नहीं है।`;
+  }
+  if (language === "mr") {
+    const billText = bill
+      ? ` सुमारे ${bill.days_until_due} दिवसांत ${formatRupees(bill.amount)} चे पुरवठादार बिल अपेक्षित आहे.`
+      : "";
+    return `मागील 7 दिवसांची दैनिक QR सरासरी ${formatRupees(metrics.currentDailyAvg)} आहे.${trend}${billText} ${formatRupees(metrics.suggestedLoan)} पर्यंतचे तुटीचे कर्ज सुचवले आहे; मुद्दल आणि मान्य शुल्क आधीच निश्चित असते, आणि Slow-Day Shield दैनिक QR च्या 10% प्रमाणे कपात करते व मंद दिवशी बाउन्स शुल्क घेत नाही.`;
+  }
+  const billText = bill
+    ? ` A supplier bill of ${formatRupees(bill.amount)} is expected in about ${bill.days_until_due} days.`
+    : "";
+  return `The recent 7-day daily QR average is ${formatRupees(metrics.currentDailyAvg)}.${trend}${billText} A shortfall loan of up to ${formatRupees(metrics.suggestedLoan)} is suggested; principal and agreed fee are fixed upfront, and Slow-Day Shield deducts 10% of Daily QR with no bounce fees on slow days.`;
+}
+
+function localizedShieldScript(
+  principal: number,
+  fee: number,
+  fixedTotal: number,
+  dailySales: number,
+  language: Language,
+): string {
+  const deduction = Math.min(dailySales * 0.1, fixedTotal);
+  const remaining = fixedTotal - deduction;
+  if (language === "hi") {
+    return `आज की दैनिक QR बिक्री ${formatRupees(dailySales)} पर Slow-Day Shield ${formatRupees(deduction)} काटता है और ${formatRupees(remaining)} बाकी छोड़ता है। ${formatRupees(principal)} मूलधन और ${formatRupees(fee)} सहमत शुल्क का कुल ${formatRupees(fixedTotal)} तय है; कटौती 10% QR या बाकी राशि, जो कम हो, उतनी ही है।`;
+  }
+  if (language === "mr") {
+    return `आजच्या दैनिक QR विक्री ${formatRupees(dailySales)} वर Slow-Day Shield ${formatRupees(deduction)} कपात करते आणि ${formatRupees(remaining)} बाकी ठेवते. ${formatRupees(principal)} मुद्दल आणि ${formatRupees(fee)} मान्य शुल्क मिळून एकूण ${formatRupees(fixedTotal)} निश्चित आहे; कपात 10% QR किंवा उर्वरित रक्कम, यापैकी कमी इतकीच असते.`;
+  }
+  return `On today's ${formatRupees(dailySales)} in Daily QR sales, Slow-Day Shield deducts ${formatRupees(deduction)} and leaves ${formatRupees(remaining)}. Principal ${formatRupees(principal)} plus agreed fee ${formatRupees(fee)} equals a fixed ${formatRupees(fixedTotal)}; the deduction is capped at the lower of 10% of QR sales or the remaining balance.`;
+}
+
+function localizedRiskScript(loan: LoanRequest, language: Language): string {
+  if (language === "hi") {
+    return `इस अनुरोध में ${formatRupees(loan.requested_amount)} मूलधन और ${formatRupees(loan.fee_amount)} सहमत शुल्क है, इसलिए कुल भुगतान ${formatRupees(loan.total_repayable)} तय है। जोखिम स्तर ${loan.risk_tier}, स्कोर ${Number(loan.risk_score).toFixed(0)} है; यह जानकारी ऋण स्वीकृति या निश्चित रिटर्न की गारंटी नहीं है।`;
+  }
+  if (language === "mr") {
+    return `या विनंतीत ${formatRupees(loan.requested_amount)} मुद्दल आणि ${formatRupees(loan.fee_amount)} मान्य शुल्क आहे, त्यामुळे एकूण परतफेड ${formatRupees(loan.total_repayable)} निश्चित आहे. जोखीम स्तर ${loan.risk_tier}, गुण ${Number(loan.risk_score).toFixed(0)} आहेत; ही माहिती कर्ज मंजुरी किंवा निश्चित परताव्याची हमी नाही.`;
+  }
+  return `This request has ${formatRupees(loan.requested_amount)} principal and ${formatRupees(loan.fee_amount)} agreed fee, for a fixed total of ${formatRupees(loan.total_repayable)}. Its risk tier is ${loan.risk_tier} with score ${Number(loan.risk_score).toFixed(0)}; this is not a loan approval or guaranteed return.`;
+}
+
+function localizedQAScript(
+  question: string,
+  metrics: QAMetricsSnapshot,
+  language: Language,
+): string {
+  const lower = question.toLowerCase();
+  const drop = lower.match(/(\d+(?:\.\d+)?)\s*%/);
+  const days = lower.match(/(\d+)\s*days?/);
+  if (drop && days && /drop|fall|slow|decreas/.test(lower)) {
+    const percent = Number(drop[1]);
+    const countDays = Number(days[1]);
+    const nextDaily = Math.max(0, metrics.qr_7d_daily_avg * (1 - percent / 100));
+    const reducedSales = metrics.qr_7d_daily_avg * percent / 100 * countDays;
+    if (language === "hi") {
+      return `${formatRupees(metrics.qr_7d_daily_avg)} के 7-दिन QR औसत पर ${percent}% गिरावट से दैनिक QR ${formatRupees(nextDaily)} होगा और ${countDays} दिनों में ${formatRupees(reducedSales)} कम QR आय होगी। तय कुल भुगतान ${formatRupees(metrics.fixed_total)} है; यह गणितीय परिदृश्य है, पूर्वानुमान नहीं।`;
+    }
+    if (language === "mr") {
+      return `${formatRupees(metrics.qr_7d_daily_avg)} च्या 7-दिवसांच्या QR सरासरीवर ${percent}% घट झाल्यास दैनिक QR ${formatRupees(nextDaily)} होईल आणि ${countDays} दिवसांत ${formatRupees(reducedSales)} कमी QR उत्पन्न होईल. एकूण परतफेड ${formatRupees(metrics.fixed_total)} निश्चित आहे; ही गणिती परिस्थिती आहे, अंदाज नाही.`;
+    }
+    return `A ${percent}% drop from the 7-day QR average of ${formatRupees(metrics.qr_7d_daily_avg)} gives ${formatRupees(nextDaily)} daily, or ${formatRupees(reducedSales)} less QR inflow over ${countDays} days. The fixed total remains ${formatRupees(metrics.fixed_total)}; this is a scenario calculation, not a forecast.`;
+  }
+  if (/safe loan cap|conservative|cap/.test(lower)) {
+    if (language === "hi") {
+      return `30-दिन का शुद्ध अधिशेष ${formatRupees(metrics.net_surplus)} है और उसका 40% Safe Loan Cap ${formatRupees(metrics.safe_loan_cap)} है; ऋण का तय कुल ${formatRupees(metrics.fixed_total)} है। यह ऐतिहासिक समेकित आँकड़ों पर आधारित सीमा है, भुगतान की गारंटी नहीं।`;
+    }
+    if (language === "mr") {
+      return `30-दिवसांचा निव्वळ अधिशेष ${formatRupees(metrics.net_surplus)} आहे आणि त्यातील 40% Safe Loan Cap ${formatRupees(metrics.safe_loan_cap)} आहे; कर्जाची निश्चित एकूण रक्कम ${formatRupees(metrics.fixed_total)} आहे. ही ऐतिहासिक एकत्रित आकडेवारीवर आधारित मर्यादा आहे, परतफेडीची हमी नाही.`;
+    }
+    return `The 30-day net surplus is ${formatRupees(metrics.net_surplus)}, producing a 40% Safe Loan Cap of ${formatRupees(metrics.safe_loan_cap)}; the request's fixed total is ${formatRupees(metrics.fixed_total)}. This cap is a screening limit from aggregated history, not a guarantee of affordability or repayment.`;
+  }
+  if (/shield|slow.day|repayment/.test(lower)) {
+    const deduction = Math.min(metrics.qr_7d_daily_avg * 0.1, metrics.fixed_total);
+    if (language === "hi") {
+      return `${formatRupees(metrics.qr_7d_daily_avg)} के 7-दिन QR औसत पर 10% Slow-Day Shield कटौती ${formatRupees(deduction)} है, जो ${formatRupees(metrics.fixed_total)} के बकाया कुल से अधिक नहीं होगी। यह लाभ-साझाकरण नहीं, तय कर्ज़ है और धीमे दिनों पर बाउंस शुल्क नहीं लगता।`;
+    }
+    if (language === "mr") {
+      return `${formatRupees(metrics.qr_7d_daily_avg)} च्या 7-दिवसांच्या QR सरासरीवर 10% Slow-Day Shield कपात ${formatRupees(deduction)} आहे आणि ती ${formatRupees(metrics.fixed_total)} या निश्चित एकूण रकमेपेक्षा जास्त नसते. हा नफ्यातील वाटा नसून निश्चित कर्ज आहे; मंद दिवशी बाउन्स शुल्क लागत नाही.`;
+    }
+    return `At the 7-day QR average of ${formatRupees(metrics.qr_7d_daily_avg)}, a 10% Slow-Day Shield deduction is ${formatRupees(deduction)}, capped by the ${formatRupees(metrics.fixed_total)} fixed total. It is fixed debt repayment rather than profit-sharing, with zero bounce fees on slow days.`;
+  }
+  if (/fraud|circular|transaction check/.test(lower)) {
+    if (language === "hi") {
+      return `समेकित आँकड़ों में ${metrics.unique_payers} अलग hashed payers और ${metrics.consistency_percent}% inflow-day consistency है। ये आँकड़े fraud या circular transactions की पुष्टि नहीं करते; इनके लिए अलग जाँच आवश्यक है।`;
+    }
+    if (language === "mr") {
+      return `एकत्रित आकडेवारीत ${metrics.unique_payers} वेगळे hashed payers आणि ${metrics.consistency_percent}% inflow-day consistency आहे. हे आकडे fraud किंवा circular transactions सिद्ध करत नाहीत; त्यासाठी स्वतंत्र तपासणी आवश्यक आहे.`;
+    }
+    return `Aggregates show ${metrics.unique_payers} distinct hashed payers (${metrics.unique_payer_ratio_percent}% of QR inflow records) and ${metrics.consistency_percent}% inflow-day consistency. These figures do not confirm fraud or circular-transaction checks; they only describe aggregated payer patterns.`;
+  }
+  if (language === "hi") {
+    return `30-दिन का दैनिक QR औसत ${formatRupees(metrics.qr_30d_daily_avg)}, consistency ${metrics.consistency_percent}% और unique payers ${metrics.unique_payers} हैं। Safe Loan Cap ${formatRupees(metrics.safe_loan_cap)} है और तय कुल भुगतान ${formatRupees(metrics.fixed_total)} है।`;
+  }
+  if (language === "mr") {
+    return `30-दिवसांची दैनिक QR सरासरी ${formatRupees(metrics.qr_30d_daily_avg)}, consistency ${metrics.consistency_percent}% आणि unique payers ${metrics.unique_payers} आहेत. Safe Loan Cap ${formatRupees(metrics.safe_loan_cap)} आहे आणि निश्चित एकूण परतफेड ${formatRupees(metrics.fixed_total)} आहे.`;
+  }
+  return `The 30-day QR daily average is ${formatRupees(metrics.qr_30d_daily_avg)}, consistency is ${metrics.consistency_percent}%, and there are ${metrics.unique_payers} unique payers. The Safe Loan Cap is ${formatRupees(metrics.safe_loan_cap)} and the fixed total is ${formatRupees(metrics.fixed_total)}.`;
+}
+
+function localizedLoanOnlyScript(loan: LoanRequest, language: Language): string {
+  if (language === "hi") {
+    return `इस अनुरोध में ${formatRupees(loan.requested_amount)} मूलधन और ${formatRupees(loan.fee_amount)} सहमत शुल्क है, कुल ${formatRupees(loan.total_repayable)}। स्थानीय समेकित QR और payer आँकड़े उपलब्ध नहीं हैं, इसलिए बिक्री या धोखाधड़ी का निष्कर्ष नहीं निकाला जा सकता।`;
+  }
+  if (language === "mr") {
+    return `या विनंतीत ${formatRupees(loan.requested_amount)} मुद्दल आणि ${formatRupees(loan.fee_amount)} मान्य शुल्क आहे; एकूण ${formatRupees(loan.total_repayable)} आहे. स्थानिक एकत्रित QR आणि payer आकडे उपलब्ध नाहीत, त्यामुळे विक्री किंवा फसवणुकीचा निष्कर्ष काढता येत नाही.`;
+  }
+  return `The request lists ${formatRupees(loan.requested_amount)} principal plus ${formatRupees(loan.fee_amount)} agreed fee, for a ${formatRupees(loan.total_repayable)} fixed total. Local aggregate QR and payer metrics are unavailable, so no sales or fraud conclusion can be grounded.`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -160,6 +322,43 @@ function makeLocalQAMetrics(metrics: MerchantMetrics, loan: LoanRequest) {
     principal: Number(loan.requested_amount),
     agreed_fee: Number(loan.fee_amount),
     net_surplus: metrics.netSurplus,
+  };
+}
+
+function parseQAMetrics(value: unknown): QAMetricsSnapshot | null {
+  if (!isRecord(value)) return null;
+  const readNumber = (key: keyof QAMetricsSnapshot): number | null => {
+    const item = value[key];
+    return typeof item === "number" && Number.isFinite(item) ? item : null;
+  };
+  const qr30DayAverage = readNumber("qr_30d_daily_avg");
+  const qr7DayAverage = readNumber("qr_7d_daily_avg");
+  const consistencyPercent = readNumber("consistency_percent");
+  const uniquePayers = readNumber("unique_payers");
+  const uniquePayerRatioPercent = readNumber("unique_payer_ratio_percent");
+  const safeLoanCap = readNumber("safe_loan_cap");
+  const fixedTotal = readNumber("fixed_total");
+  const principal = readNumber("principal");
+  const agreedFee = readNumber("agreed_fee");
+  const netSurplus = readNumber("net_surplus");
+  if (
+    qr30DayAverage === null || qr7DayAverage === null || consistencyPercent === null ||
+    uniquePayers === null || uniquePayerRatioPercent === null || safeLoanCap === null ||
+    fixedTotal === null || principal === null || agreedFee === null || netSurplus === null
+  ) {
+    return null;
+  }
+  return {
+    qr_30d_daily_avg: qr30DayAverage,
+    qr_7d_daily_avg: qr7DayAverage,
+    consistency_percent: consistencyPercent,
+    unique_payers: uniquePayers,
+    unique_payer_ratio_percent: uniquePayerRatioPercent,
+    safe_loan_cap: safeLoanCap,
+    fixed_total: fixedTotal,
+    principal,
+    agreed_fee: agreedFee,
+    net_surplus: netSurplus,
   };
 }
 
@@ -272,7 +471,9 @@ function App() {
   const [portalPage, setPortalPage] = useState<PortalPage>(() =>
     readSession()?.role === "lender" ? "discover" : "overview",
   );
-  const [language, setLanguage] = useState<Language>("en");
+  const [language, setLanguage] = useState<Language>(() => readLanguagePreference());
+  const languageRef = useRef(language);
+  languageRef.current = language;
   const [source, setSource] = useState<DataSource>("demo");
   const [merchant, setMerchant] = useState<DemoUser>(DEMO_MERCHANT);
   const [users, setUsers] = useState<DemoUser[]>(MOCK_USERS);
@@ -290,7 +491,9 @@ function App() {
   );
   const [questions, setQuestions] = useState<Record<string, string>>({});
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [qaAskedQuestions, setQaAskedQuestions] = useState<Record<string, string>>({});
   const [qaGrounding, setQaGrounding] = useState<Record<string, QAGrounding>>({});
+  const [voiceUnavailable, setVoiceUnavailable] = useState(false);
   const [busy, setBusy] = useState<BusyAction>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [pledgedLoanIds, setPledgedLoanIds] = useState<string[]>([]);
@@ -334,6 +537,18 @@ function App() {
     const timeout = window.setTimeout(() => setToast(null), 4200);
     return () => window.clearTimeout(timeout);
   }, [toast]);
+
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== LANGUAGE_STORAGE_KEY) return;
+      const nextLanguage = parseLanguage(event.newValue);
+      if (nextLanguage && nextLanguage !== language) {
+        handleLanguageChange(nextLanguage, false);
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, [language, metrics, nudge, portalPage, loans, qaGrounding, qaAskedQuestions, questions, answers]);
 
   async function refreshDashboard(showToast = false): Promise<void> {
     if (!session) return;
@@ -474,6 +689,7 @@ function App() {
     setPortalPage(nextSession.role === "lender" ? "discover" : "overview");
     setQuestions({});
     setAnswers({});
+    setQaAskedQuestions({});
     setQaGrounding({});
     setBusy(null);
     setPledgedLoanIds(readPledgedLoanIds(nextSession.id));
@@ -543,7 +759,7 @@ function App() {
 
   function handleSignOut(): void {
     clearSession();
-    window.speechSynthesis?.cancel();
+    stop();
     setSession(null);
     setToast(null);
     setBusy(null);
@@ -574,11 +790,59 @@ function App() {
     return localNudge(currentMetrics, selectedLanguage);
   }
 
-  async function handleLanguageChange(nextLanguage: Language): Promise<void> {
+  function playVoiceScript(text: string, selectedLanguage: Language, playbackId: string): void {
+    const activeId = speak(text, selectedLanguage, playbackId);
+    setVoiceUnavailable(activeId === null);
+  }
+
+  function handleLanguageChange(nextLanguage: Language, persist = true): void {
+    if (nextLanguage === language) return;
     setLanguage(nextLanguage);
-    if (!activeConsent || !metrics || !nudge) return;
-    const text = await requestNudge(merchant.id, metrics, nextLanguage);
-    setNudge({ text, suggestedLoan: metrics.suggestedLoan });
+    if (persist) {
+      try {
+        window.localStorage.setItem(LANGUAGE_STORAGE_KEY, nextLanguage);
+      } catch {
+        setToast({ message: "Language changed for this session; browser storage is unavailable.", kind: "info" });
+      }
+    }
+
+    stop();
+    setVoiceUnavailable(!supportsSpeechSynthesis());
+    if (metrics && nudge) {
+      setNudge({ text: localNudge(metrics, nextLanguage), suggestedLoan: metrics.suggestedLoan });
+    }
+    setAnswers((current) => {
+      const localized = { ...current };
+      for (const loan of loans) {
+        if (!current[loan.id]) continue;
+        const prompt = qaAskedQuestions[loan.id] ?? questions[loan.id] ?? "";
+        const groundedMetrics = qaGrounding[loan.id]?.metrics;
+        localized[loan.id] = groundedMetrics
+          ? localizedQAScript(prompt, groundedMetrics, nextLanguage)
+          : localizedLoanOnlyScript(loan, nextLanguage);
+      }
+      return localized;
+    });
+
+    let script = "";
+    let playbackId = "language-change";
+    if (session?.role === "merchant" && portalPage === "overview" && metrics && nudge) {
+      script = localizedNudgeScript(metrics, nextLanguage);
+      playbackId = "merchant-nudge";
+    } else if (session?.role === "lender" && portalPage === "discover") {
+      const answeredLoan = loans.find((loan) => Boolean(answers[loan.id]));
+      const loan = answeredLoan ?? loans[0];
+      if (loan) {
+        const groundedMetrics = qaGrounding[loan.id]?.metrics;
+        script = answeredLoan && groundedMetrics
+          ? localizedQAScript(qaAskedQuestions[loan.id] ?? questions[loan.id] ?? "", groundedMetrics, nextLanguage)
+          : answeredLoan
+            ? localizedLoanOnlyScript(loan, nextLanguage)
+            : localizedRiskScript(loan, nextLanguage);
+        playbackId = answeredLoan ? `qa-${loan.id}` : `risk-${loan.id}`;
+      }
+    }
+    if (script) playVoiceScript(script, nextLanguage, playbackId);
   }
 
   async function handleSimulateSlowWeek(): Promise<void> {
@@ -948,7 +1212,7 @@ function App() {
     if (!borrower) {
       setAnswers((current) => ({
         ...current,
-        [loan.id]: `This request has a fixed total of ${formatRupees(loan.total_repayable)}. Borrower-specific aggregate metrics are not available in this portal view.`,
+        [loan.id]: localizedLoanOnlyScript(loan, language),
       }));
       return;
     }
@@ -956,6 +1220,7 @@ function App() {
       question,
       users.flatMap((user) => [user.name, user.upi_handle]),
     );
+    setQaAskedQuestions((current) => ({ ...current, [loan.id]: safeQuestion }));
     const localMetrics = borrower.id === merchant.id && activeConsent ? metrics : null;
     const localPayload = localMetrics
       ? { metrics: makeLocalQAMetrics(localMetrics, loan), question: safeQuestion }
@@ -1012,16 +1277,28 @@ function App() {
           };
         }
         answer = consentUnavailable
-          ? `This request has a fixed total of ${formatRupees(loan.total_repayable)}. Borrower-specific metrics are unavailable because active data consent is required.`
+          ? localizedLoanOnlyScript(loan, language)
           : localMetrics
-            ? localAnswer(safeQuestion, localMetrics, loan)
-            : localLoanOnlyAnswer(safeQuestion, loan);
+            ? localAnswer(safeQuestion, localMetrics, loan, language)
+            : localLoanOnlyAnswer(safeQuestion, loan, language);
         sentToLlm = false;
       }
-      setAnswers((current) => ({ ...current, [loan.id]: answer }));
+      const payloadRecord = isRecord(payload) ? payload : null;
+      const groundedMetrics = parseQAMetrics(payloadRecord?.metrics);
+      const finalLanguage = languageRef.current;
+      const finalAnswer = finalLanguage === language
+        ? answer
+        : groundedMetrics
+          ? localizedQAScript(safeQuestion, groundedMetrics, finalLanguage)
+          : localizedLoanOnlyScript(loan, finalLanguage);
+      setAnswers((current) => ({ ...current, [loan.id]: finalAnswer }));
       setQaGrounding((current) => ({
         ...current,
-        [loan.id]: { json: JSON.stringify(payload, null, 2), sentToLlm },
+        [loan.id]: {
+          json: JSON.stringify(payload, null, 2),
+          sentToLlm,
+          metrics: groundedMetrics,
+        },
       }));
     } catch (error) {
       console.error("Lender Q&A failed.", error);
@@ -1031,82 +1308,22 @@ function App() {
     }
   }
 
-  async function speakAnswer(text: string): Promise<void> {
-    if (!text.trim()) return;
-    if (!("speechSynthesis" in window)) {
-      setToast({ message: "Speech playback is not supported in this browser.", kind: "error" });
-      return;
-    }
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = LANGUAGES.find((item) => item.id === language)?.speech ?? "en-IN";
-    window.speechSynthesis.speak(utterance);
+  function localAnswer(
+    question: string,
+    currentMetrics: MerchantMetrics,
+    loan: LoanRequest,
+    selectedLanguage: Language,
+  ): string {
+    return localizedQAScript(question, makeLocalQAMetrics(currentMetrics, loan), selectedLanguage);
   }
 
-  async function speakSummary(text: string): Promise<void> {
-    if (!text.trim()) return;
-    let spokenText = text;
-    if (source === "live" && supabase) {
-      try {
-        const { data, error } = await supabase.functions.invoke("paytm-setu-ai", {
-          body: { mode: "tts", text, lang: language },
-        });
-        if (!error && isRecord(data) && typeof data.result === "string") {
-          spokenText = data.result;
-        } else if (error) {
-          console.warn("TTS function unavailable; reading the summary directly.", error);
-        }
-      } catch (error) {
-        console.warn("TTS request failed; reading the summary directly.", error);
-      }
-    }
-    if (!("speechSynthesis" in window)) {
-      setToast({ message: "Speech playback is not supported in this browser.", kind: "error" });
-      return;
-    }
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(spokenText);
-    utterance.lang = LANGUAGES.find((item) => item.id === language)?.speech ?? "en-IN";
-    window.speechSynthesis.speak(utterance);
+  function localLoanOnlyAnswer(
+    _question: string,
+    loan: LoanRequest,
+    selectedLanguage: Language,
+  ): string {
+    return localizedLoanOnlyScript(loan, selectedLanguage);
   }
-
-  function localAnswer(question: string, currentMetrics: MerchantMetrics, loan: LoanRequest): string {
-    const lower = question.toLowerCase();
-    const drop = lower.match(/(\d+(?:\.\d+)?)\s*%/);
-    const days = lower.match(/(\d+)\s*days?/);
-    if (drop && days && /drop|fall|slow|decreas/.test(lower)) {
-      const percent = Number(drop[1]);
-      const nextDaily = Math.max(
-        0,
-        currentMetrics.currentDailyAvg * (1 - percent / 100),
-      );
-      const reducedSales = currentMetrics.currentDailyAvg * percent / 100 * Number(days[1]);
-      return `A ${percent}% drop from the 7-day QR average of ${formatRupees(currentMetrics.currentDailyAvg)} gives ${formatRupees(nextDaily)} daily, or ${formatRupees(reducedSales)} less QR inflow over ${days[1]} days. The fixed total remains ${formatRupees(loan.total_repayable)}; this is a scenario calculation, not a forecast.`;
-    }
-    if (/safe loan cap|conservative|cap/.test(lower)) {
-      return `The 30-day net surplus is ${formatRupees(currentMetrics.netSurplus)}, producing a 40% Safe Loan Cap of ${formatRupees(currentMetrics.safeLoanCap)}; the request's fixed total is ${formatRupees(loan.total_repayable)}. This cap is a screening limit from aggregated history, not a guarantee of affordability or repayment.`;
-    }
-    if (/shield|slow.day|repayment/.test(lower)) {
-      const deduction = Math.min(currentMetrics.currentDailyAvg * 0.1, Number(loan.total_repayable));
-      return `At the 7-day QR average of ${formatRupees(currentMetrics.currentDailyAvg)}, a 10% Slow-Day Shield deduction is ${formatRupees(deduction)}, capped by the ${formatRupees(loan.total_repayable)} fixed total. It is fixed debt repayment rather than profit-sharing, with zero bounce fees on slow days.`;
-    }
-    if (/fraud|circular|transaction check/.test(lower)) {
-      return `Aggregates show ${currentMetrics.uniquePayerCount} distinct hashed payers (${formatPercent(currentMetrics.uniquePayerRatio)} of QR inflow records) and ${formatPercent(currentMetrics.consistencyScore)} inflow-day consistency. These figures do not confirm fraud or circular-transaction checks; they only describe aggregated payer patterns.`;
-    }
-    return `The 30-day QR daily average is ${formatRupees(currentMetrics.baselineDailyAvg)}, consistency is ${formatPercent(currentMetrics.consistencyScore)}, and there are ${currentMetrics.uniquePayerCount} unique payers. The Safe Loan Cap is ${formatRupees(currentMetrics.safeLoanCap)} and the fixed total is ${formatRupees(loan.total_repayable)}.`;
-  }
-
-  function localLoanOnlyAnswer(question: string, loan: LoanRequest): string {
-    const lower = question.toLowerCase();
-    const detail = /fraud|circular/.test(lower)
-      ? "No aggregated payer metrics or fraud-check results are available locally, so these checks cannot be verified."
-      : /safe loan cap|conservative|cap/.test(lower)
-        ? "The Safe Loan Cap and cash-flow averages are not available locally, so its conservatism cannot be assessed."
-        : "Borrower-specific QR and payer aggregates are unavailable locally, so no sales-drop or fraud conclusion can be grounded.";
-    return `The request lists ${formatRupees(loan.requested_amount)} principal plus ${formatRupees(loan.fee_amount)} agreed fee, for a ${formatRupees(loan.total_repayable)} fixed total. ${detail}`;
-  }
-
-  const activeLanguage = LANGUAGES.find((item) => item.id === language) ?? LANGUAGES[0];
 
   if (!session) {
     return <LoginScreen onAuthenticated={handleAuthenticated} />;
@@ -1142,19 +1359,23 @@ function App() {
               <span className="connection-dot" />
               {source === "live" ? "Supabase live" : "Demo mode"}
             </span>
-            <label className="language-select">
-              <span className="sr-only">Choose language</span>
-              <select
-                value={language}
-                onChange={(event) => void handleLanguageChange(event.target.value as Language)}
-                aria-label="Choose voice language"
-              >
-                {LANGUAGES.map((item) => (
-                  <option value={item.id} key={item.id}>{item.label}</option>
-                ))}
-              </select>
-              <ChevronDown size={14} />
-            </label>
+            <div className="language-switcher" role="group" aria-label="Choose language"
+              title="0 Paid Voice APIs · Browser Web Speech API">
+              {LANGUAGES.map((item) => (
+                <button
+                  type="button"
+                  key={item.id}
+                  className={language === item.id ? "language-switcher-active" : ""}
+                  aria-pressed={language === item.id}
+                  aria-label={`Use ${item.label}`}
+                  onClick={() => handleLanguageChange(item.id)}
+                >
+                  <span className="language-full">{item.label}</span>
+                  <span className="language-short">{item.id.toUpperCase()}</span>
+                </button>
+              ))}
+            </div>
+            {voiceUnavailable && <span className="voice-header-fallback">Browser speech unavailable</span>}
             <div className="topbar-user">
               <span className="topbar-user-avatar">{session.name.slice(0, 1).toUpperCase()}</span>
               <span className="topbar-user-name">{session.name}</span>
@@ -1213,10 +1434,9 @@ function App() {
             activeConsent={Boolean(activeConsent)}
             source={source}
             busy={busy}
-            languageLabel={activeLanguage.label}
+            language={language}
             onSimulate={() => void handleSimulateSlowWeek()}
             onRequestLoan={() => void handleRequestLoan()}
-            onSpeak={speakSummary}
             onConsent={() => setPortalPage("consent")}
           />
         )}
@@ -1225,8 +1445,8 @@ function App() {
             loans={loans}
             merchantId={merchant.id}
             busy={busy}
+            language={language}
             onRepaymentMode={(loan, mode) => void handleRepaymentMode(loan, mode)}
-            onSpeak={speakSummary}
           />
         )}
         {session.role === "lender" && portalPage === "discover" && (
@@ -1241,13 +1461,12 @@ function App() {
             answers={answers}
             qaGrounding={qaGrounding}
             source={source}
+            language={language}
             onQuestionChange={(loanId, value) =>
               setQuestions((current) => ({ ...current, [loanId]: value }))
             }
             onAsk={(loan, question) => void handleQuestion(loan, question)}
-            onListenAnswer={speakAnswer}
             onPledge={handlePledgeLoan}
-            onSpeak={speakSummary}
           />
         )}
         {session.role === "lender" && portalPage === "pledged" && (
@@ -1345,6 +1564,53 @@ function MetricCard({
   );
 }
 
+function VoiceControl({
+  playbackId,
+  text,
+  language,
+  className = "",
+  label = "Listen",
+  light = false,
+}: {
+  playbackId: string;
+  text: string;
+  language: Language;
+  className?: string;
+  label?: string;
+  light?: boolean;
+}) {
+  const [activeId, setActiveId] = useState<string | null>(() => getActivePlaybackId());
+  const [fallback, setFallback] = useState(false);
+  const active = activeId === playbackId && isSpeaking();
+
+  useEffect(() => subscribeToVoice(setActiveId), []);
+
+  function togglePlayback(): void {
+    if (active) {
+      stop();
+      return;
+    }
+    const startedId = speak(text, language, playbackId);
+    setFallback(startedId === null);
+  }
+
+  return (
+    <div className={`voice-control ${className}`}>
+      <button
+        type="button"
+        className={`listen-button ${light ? "listen-light" : ""} ${active ? "voice-control-active" : ""}`}
+        onClick={togglePlayback}
+        title="0 Paid Voice APIs · Browser Web Speech API"
+        aria-label={`${active ? "Stop" : label} speech playback`}
+      >
+        {active ? <span className="voice-speaking-indicator" aria-hidden="true" /> : <Headphones size={14} />}
+        {active ? "Stop" : label}
+      </button>
+      {fallback && <small className="voice-fallback">Browser speech is unavailable; read the localized script above.</small>}
+    </div>
+  );
+}
+
 function MerchantView({
   merchant,
   metrics,
@@ -1352,10 +1618,9 @@ function MerchantView({
   activeConsent,
   source,
   busy,
-  languageLabel,
+  language,
   onSimulate,
   onRequestLoan,
-  onSpeak,
   onConsent,
 }: {
   merchant: DemoUser;
@@ -1364,10 +1629,9 @@ function MerchantView({
   activeConsent: boolean;
   source: DataSource;
   busy: BusyAction;
-  languageLabel: string;
+  language: Language;
   onSimulate: () => void;
   onRequestLoan: () => void;
-  onSpeak: (text: string) => Promise<void>;
   onConsent: () => void;
 }) {
   const values = metrics
@@ -1423,7 +1687,9 @@ function MerchantView({
         },
       ]
     : [];
-  const nudgeText = nudge?.text ?? "";
+  const nudgeText = nudge && metrics
+    ? localizedNudgeScript(metrics, language)
+    : nudge?.text ?? "";
 
   return (
     <div className="view-stack">
@@ -1475,7 +1741,7 @@ function MerchantView({
               {!activeConsent
                 ? "Consent is currently paused. No new cash-flow data is being read."
                 : nudge
-                  ? nudge.text
+                  ? nudgeText
                   : "No 15% cash-flow dip or near-term recurring supplier bill was detected in the latest window."}
             </p>
             {nudge && (
@@ -1488,9 +1754,12 @@ function MerchantView({
                   {busy === "request" ? <RefreshCw className="animate-spin" size={15} /> : <ArrowRight size={15} />}
                   Request suggested shortfall
                 </button>
-                <button className="listen-button listen-light" onClick={() => void onSpeak(nudgeText)}>
-                  <Headphones size={15} /> Listen · {languageLabel}
-                </button>
+                <VoiceControl
+                  playbackId="merchant-nudge"
+                  text={nudgeText}
+                  language={language}
+                  light
+                />
               </div>
             )}
           </div>
@@ -1534,14 +1803,14 @@ function MerchantLoansView({
   loans,
   merchantId,
   busy,
+  language,
   onRepaymentMode,
-  onSpeak,
 }: {
   loans: LoanRequest[];
   merchantId: string;
   busy: BusyAction;
+  language: Language;
   onRepaymentMode: (loan: LoanRequest, mode: LoanRequest["repayment_mode"]) => void;
-  onSpeak: (text: string) => Promise<void>;
 }) {
   const merchantLoans = loans.filter(
     (loan) => loan.borrower_id === merchantId,
@@ -1629,12 +1898,12 @@ function MerchantLoansView({
                   </div>
                 )}
               </div>
-              <button
-                className="listen-button merchant-loan-listen"
-                onClick={() => void onSpeak(`${card.headline}. ${card.summary} Fixed total repayment ${formatRupees(loan.total_repayable)}.`)}
-              >
-                <Headphones size={14} /> Listen
-              </button>
+              <VoiceControl
+                playbackId={`merchant-loan-${loan.id}`}
+                text={localizedRiskScript(loan, language)}
+                language={language}
+                className="merchant-loan-listen"
+              />
             </article>
           );
         }) : (
@@ -1660,7 +1929,7 @@ function MerchantLoansView({
           <b>Fixed debt obligation, NOT profit-sharing. Principal + Agreed Fee is fixed upfront — zero bounce fees on slow or rainy days.</b>
         </div>
 
-        <DailyQrSimulator loans={merchantLoans} onSpeak={onSpeak} />
+        <DailyQrSimulator loans={merchantLoans} language={language} />
       </section>
 
       <div className="compliance-strip">
@@ -1677,13 +1946,14 @@ function MerchantLoansView({
 
 function DailyQrSimulator({
   loans,
-  onSpeak,
+  language,
 }: {
   loans: LoanRequest[];
-  onSpeak: (text: string) => Promise<void>;
+  language: Language;
 }) {
   const [dailySales, setDailySales] = useState(300);
   const [selectedLoanId, setSelectedLoanId] = useState("auto");
+  const previousLanguage = useRef(language);
   const activeLoans = loans.filter((loan) =>
     ["matched", "disbursed", "repaying", "overdue"].includes(loan.status),
   );
@@ -1704,6 +1974,13 @@ function DailyQrSimulator({
       : dailySales === 10_000 && fixedTotal === 1100
         ? `${formatRupees(salesLinkedRemaining)} left for Day 2`
       : "Remaining balance carried forward";
+  const voiceScript = localizedShieldScript(principal, fee, fixedTotal, dailySales, language);
+
+  useEffect(() => {
+    if (previousLanguage.current === language) return;
+    previousLanguage.current = language;
+    speak(voiceScript, language, "slow-day-shield");
+  }, [language]);
 
   return (
     <div className="daily-qr-simulator">
@@ -1781,12 +2058,8 @@ function DailyQrSimulator({
         </article>
       </div>
       <p className="simulator-cap-formula"><ShieldCheck size={15} /> Daily Deduction = min(0.10 × Daily QR, Remaining Balance) — no over-deduction.</p>
-      <button
-        className="listen-button simulator-listen"
-        onClick={() => void onSpeak(`The fixed total is ${formatRupees(fixedTotal)}. At ${formatRupees(dailySales)} in daily QR sales, the Slow-Day Shield deducts ${formatRupees(salesLinkedDeduction)} and leaves ${formatRupees(salesLinkedRemaining)} remaining. The deduction is capped at the remaining balance.`)}
-      >
-        <Headphones size={15} /> Listen to comparison
-      </button>
+      <p className="voice-script">{voiceScript}</p>
+      <VoiceControl playbackId="slow-day-shield" text={voiceScript} language={language} className="simulator-listen" />
     </div>
   );
 }
@@ -1802,11 +2075,10 @@ function LenderView({
   answers,
   qaGrounding,
   source,
+  language,
   onQuestionChange,
   onAsk,
-  onListenAnswer,
   onPledge,
-  onSpeak,
 }: {
   loans: LoanRequest[];
   borrowerById: Map<string, DemoUser>;
@@ -1818,11 +2090,10 @@ function LenderView({
   answers: Record<string, string>;
   qaGrounding: Record<string, QAGrounding>;
   source: DataSource;
+  language: Language;
   onQuestionChange: (loanId: string, value: string) => void;
   onAsk: (loan: LoanRequest, question: string) => void;
-  onListenAnswer: (text: string) => Promise<void>;
   onPledge: (loan: LoanRequest) => Promise<boolean>;
-  onSpeak: (text: string) => Promise<void>;
 }) {
   const [tierFilter, setTierFilter] = useState<"all" | "A" | "B" | "C">("all");
   const [statusFilter, setStatusFilter] = useState<"all" | LoanStatus>("all");
@@ -1926,6 +2197,7 @@ function LenderView({
                   <span className="risk-score">Risk {Number(loan.risk_score).toFixed(0)}</span>
                 </div>
                 <p className="risk-summary">{card.summary}</p>
+                <p className="risk-voice-script">{localizedRiskScript(loan, language)}</p>
                 <ul className="risk-strengths">
                   {card.strengths.map((strength) => (
                     <li key={strength}><Check size={13} />{strength}</li>
@@ -2028,9 +2300,12 @@ function LenderView({
                     <div className="qa-answer">
                       <Sparkles size={14} />
                       <p>{answers[loan.id]}</p>
-                      <button aria-label="Listen to answer" onClick={() => void onListenAnswer(answers[loan.id])}>
-                        <Headphones size={14} /><span>Listen</span>
-                      </button>
+                      <VoiceControl
+                        playbackId={`qa-${loan.id}`}
+                        text={answers[loan.id]}
+                        language={language}
+                        className="qa-answer-voice"
+                      />
                     </div>
                     {qaGrounding[loan.id] && (
                       <details className="qa-json-toggle">
@@ -2046,12 +2321,12 @@ function LenderView({
               </div>
 
               <div className="risk-card-listen">
-                <button
-                  className="listen-button"
-                  onClick={() => void onSpeak(`${card.headline}. ${card.summary} Strengths: ${card.strengths.join(". ")} Watchout: ${card.watchout}`)}
-                >
-                  <Headphones size={14} /> Listen to risk card
-                </button>
+                <VoiceControl
+                  playbackId={`risk-${loan.id}`}
+                  text={localizedRiskScript(loan, language)}
+                  language={language}
+                  label="Listen to risk card"
+                />
                 <span><Clock3 size={12} /> Added {formatDate(loan.created_at)}</span>
               </div>
             </article>
