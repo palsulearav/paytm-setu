@@ -445,6 +445,14 @@ function formatDate(value: string): string {
   }).format(new Date(value));
 }
 
+function formatAuditTimestamp(value: string): string {
+  return new Intl.DateTimeFormat("en-IN", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "Asia/Kolkata",
+  }).format(new Date(value));
+}
+
 async function fetchCashflowRows(
   client: SupabaseClient,
   merchantId: string,
@@ -1119,12 +1127,14 @@ function App() {
     }
   }
 
-  async function handleConsentToggle(): Promise<void> {
+  async function handleConsentToggle(revoking: boolean): Promise<void> {
     setBusy("consent");
     const timestamp = new Date().toISOString();
+    let persisted = false;
+    let savedGrant: ConsentRecord | null = null;
     try {
-      if (activeConsent) {
-        if (source === "live" && supabase) {
+      if (source === "live" && supabase) {
+        if (revoking) {
           const { data, error } = await supabase
             .from("dpdp_consents")
             .update({ revoked_at: timestamp })
@@ -1133,10 +1143,30 @@ function App() {
             .is("revoked_at", null)
             .select("id");
           if (error) throw error;
-          if (!data || data.length === 0) {
-            throw new Error("No active consent was found to revoke.");
-          }
+          if (!data || data.length === 0) throw new Error("No active consent was found to revoke.");
+        } else {
+          const { data, error } = await supabase
+            .from("dpdp_consents")
+            .insert({
+              user_id: merchant.id,
+              scope: CONSENT_SCOPE,
+              granted_at: timestamp,
+              revoked_at: null,
+            })
+            .select("id, user_id, scope, granted_at, revoked_at")
+            .single();
+          if (error) throw error;
+          savedGrant = parseConsent(data);
+          if (!savedGrant) throw new Error("Supabase returned an invalid consent record.");
         }
+        persisted = true;
+      }
+    } catch (error) {
+      console.error("Could not persist the consent update; applying a local fallback.", error);
+    }
+
+    try {
+      if (revoking) {
         setConsents((current) =>
           current.map((record) =>
             record.user_id === merchant.id &&
@@ -1150,41 +1180,25 @@ function App() {
         setMetrics(null);
         setNudge(null);
         setToast({
-          message: "Consent revoked. No new cash-flow data will be read for loan offers.",
-          kind: "success",
+          message: persisted
+            ? "Consent revoked. Your Risk Card is hidden and proactive nudges are paused."
+            : "Consent revoked for this session. Supabase could not save the change; the Risk Card is hidden locally.",
+          kind: persisted ? "success" : "info",
         });
       } else {
-        if (source === "live" && supabase) {
-          const { data, error } = await supabase
-            .from("dpdp_consents")
-            .insert({
-              user_id: merchant.id,
-              scope: CONSENT_SCOPE,
-              granted_at: timestamp,
-              revoked_at: null,
-            })
-            .select("id, user_id, scope, granted_at, revoked_at")
-            .single();
-          if (error) throw error;
-          const saved = parseConsent(data);
-          if (!saved) throw new Error("Supabase returned an invalid consent record.");
-          setConsents((current) => [saved, ...current]);
-        } else {
-          setConsents((current) => [
-            {
-              id: crypto.randomUUID(),
-              user_id: merchant.id,
-              scope: CONSENT_SCOPE,
-              granted_at: timestamp,
-              revoked_at: null,
-            },
-            ...current,
-          ]);
-        }
-        setToast({ message: "Consent granted. Refreshing consented cash-flow metrics.", kind: "success" });
-        if (source === "live") {
+        const grantRecord = savedGrant ?? {
+          id: crypto.randomUUID(),
+          user_id: merchant.id,
+          scope: CONSENT_SCOPE,
+          granted_at: timestamp,
+          revoked_at: null,
+        };
+        setConsents((current) => [grantRecord, ...current]);
+        if (persisted && source === "live") {
+          setToast({ message: "Consent granted. Refreshing consented cash-flow metrics.", kind: "success" });
           await refreshDashboard();
         } else {
+          setSource("demo");
           const mockEntries = makeMockEntries();
           setEntries(mockEntries);
           const mockMetrics = calculateMerchantMetrics(mockEntries);
@@ -1194,11 +1208,17 @@ function App() {
               ? { text: localNudge(mockMetrics, language), suggestedLoan: mockMetrics.suggestedLoan }
               : null,
           );
+          setToast({
+            message: persisted
+              ? "Consent granted using local demo data."
+              : "Consent granted for this session only; Supabase could not save the change.",
+            kind: persisted ? "success" : "info",
+          });
         }
       }
     } catch (error) {
-      console.error("Could not update DPDP consent.", error);
-      setToast({ message: "Consent update failed. Please try again.", kind: "error" });
+      console.error("Could not apply the local consent update.", error);
+      setToast({ message: "Consent could not be updated. Please retry.", kind: "error" });
     } finally {
       setBusy((current) => current === "consent" ? null : current);
     }
@@ -1473,18 +1493,16 @@ function App() {
           <PledgedLoansView
             loans={loans}
             pledgedLoanIds={pledgedLoanIds}
-            borrowerById={borrowerById}
             busy={busy}
             onStatus={(loan, status) => void handleLoanStatus(loan, status)}
           />
         )}
         {session.role === "merchant" && portalPage === "consent" && (
           <ConsentView
-            merchant={merchant}
             consents={consentHistory}
             active={Boolean(activeConsent)}
             busy={busy === "consent"}
-            onToggle={() => void handleConsentToggle()}
+            onToggle={(revoking) => void handleConsentToggle(revoking)}
           />
         )}
       </main>
@@ -2178,12 +2196,26 @@ function LenderView({
           const loadingQuestion = busy === `qa-${loan.id}`;
           const loadingStatus = busy === `loan-${loan.id}`;
 
+          if (isPrimary && !activeConsent) {
+            return (
+              <article className="loan-card consent-hidden-card" key={loan.id}>
+                <div className="consent-hidden-message">
+                  <LockKeyhole size={21} />
+                  <div>
+                    <b>Consent Revoked — Hidden under DPDP Act</b>
+                    <span>This borrower’s Risk Card and cash-flow metrics are hidden until consent is granted again.</span>
+                  </div>
+                </div>
+              </article>
+            );
+          }
+
           return (
             <article className="loan-card" key={loan.id}>
               <div className="loan-card-top">
-                <div className="borrower-avatar">{borrower?.name.slice(0, 1) ?? "M"}</div>
+                <div className="borrower-avatar">M</div>
                 <div className="min-w-0 flex-1">
-                  <p className="loan-borrower-name">{borrower?.name ?? "Verified merchant"}</p>
+                  <p className="loan-borrower-name">Anonymized merchant</p>
                   <p className="loan-borrower-caption">
                     <BadgeCheck size={12} /> Tier {borrower?.trust_tier ?? "—"} merchant
                   </p>
@@ -2284,7 +2316,7 @@ function LenderView({
                     value={question}
                     onChange={(event) => onQuestionChange(loan.id, event.target.value)}
                     placeholder="Ask about this borrower's aggregated metrics…"
-                    aria-label={`Ask a question about ${borrower?.name ?? "the borrower"}`}
+                    aria-label="Ask a question about this anonymized borrower"
                   />
                   <button
                     className="qa-submit"
@@ -2344,7 +2376,7 @@ function LenderView({
             <button className="modal-close" type="button" aria-label="Close confirmation" onClick={() => setSelectedLoan(null)} disabled={confirming}><X size={17} /></button>
             <span className="section-kicker">INDIVIDUAL P2P COMMITMENT</span>
             <h2 id="pledge-modal-title">Confirm this borrower pledge</h2>
-            <p className="pledge-modal-borrower">{borrowerById.get(selectedLoan.borrower_id)?.name ?? "Verified merchant"} · Tier {selectedLoan.risk_tier}</p>
+            <p className="pledge-modal-borrower">Anonymized merchant · Tier {selectedLoan.risk_tier}</p>
             <div className="pledge-economics">
               <div><span>Principal</span><b>{formatRupees(selectedLoan.requested_amount)}</b></div>
               <div><span>Agreed fee</span><b>{formatRupees(selectedLoan.fee_amount)}</b></div>
@@ -2372,13 +2404,11 @@ function LenderView({
 function PledgedLoansView({
   loans,
   pledgedLoanIds,
-  borrowerById,
   busy,
   onStatus,
 }: {
   loans: LoanRequest[];
   pledgedLoanIds: string[];
-  borrowerById: Map<string, DemoUser>;
   busy: BusyAction;
   onStatus: (loan: LoanRequest, status: LoanStatus) => void;
 }) {
@@ -2409,15 +2439,14 @@ function PledgedLoansView({
       {pledged.length ? (
         <section className="pledged-loan-list" aria-label="Pledged loan requests">
           {pledged.map((loan) => {
-            const borrower = borrowerById.get(loan.borrower_id);
             const nextStatus = STATUS_FLOW[loan.status];
             const loading = busy === `loan-${loan.id}`;
             return (
               <article className="pledged-loan-row" key={loan.id}>
-                <div className="pledged-borrower-avatar">{borrower?.name.slice(0, 1) ?? "M"}</div>
+                <div className="pledged-borrower-avatar">M</div>
                 <div className="pledged-loan-details">
                   <div className="pledged-loan-heading">
-                    <h3>{borrower?.name ?? "Verified merchant"}</h3>
+                    <h3>Anonymized merchant</h3>
                     <RiskTier tier={loan.risk_tier} />
                     <StatusBadge status={loan.status} />
                   </div>
@@ -2500,38 +2529,56 @@ function LifecycleStepper({ status }: { status: LoanStatus }) {
 }
 
 function ConsentView({
-  merchant,
   consents,
   active,
   busy,
   onToggle,
 }: {
-  merchant: DemoUser;
   consents: ConsentRecord[];
   active: boolean;
   busy: boolean;
-  onToggle: () => void;
+  onToggle: (revoking: boolean) => void;
 }) {
+  const [confirmRevoke, setConfirmRevoke] = useState(false);
   const auditEvents = consents
     .flatMap((record) => [
       {
         id: `${record.id}:grant`,
-        action: "Consent granted",
+        action: "CONSENT_GRANTED",
         timestamp: record.granted_at,
-        revoked: false,
-        scope: record.scope,
+        status: record.revoked_at ? "Revoked" : "Active",
+        scope: "Aggregated QR Metrics · 3-Party Disclosure",
       },
       ...(record.revoked_at
         ? [{
             id: `${record.id}:revoke`,
-            action: "Consent revoked",
+            action: "CONSENT_REVOKED",
             timestamp: record.revoked_at,
-            revoked: true,
-            scope: record.scope,
+            status: "Revoked",
+            scope: "Aggregated QR Metrics · 3-Party Disclosure",
           }]
         : []),
     ])
-    .sort((left, right) => Date.parse(right.timestamp) - Date.parse(left.timestamp));
+    .sort((left, right) => Date.parse(left.timestamp) - Date.parse(right.timestamp));
+
+  function exportAuditLog(): void {
+    const exportRows = auditEvents.map((event) => ({
+      timestamp: event.timestamp,
+      timestamp_ist: formatAuditTimestamp(event.timestamp),
+      action: event.action,
+      scope: event.scope,
+      status: event.status,
+    }));
+    const blob = new Blob([JSON.stringify(exportRows, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "paytm-setu-consent-audit.json";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
 
   return (
     <div className="view-stack">
@@ -2552,25 +2599,33 @@ function ConsentView({
         <section className="panel consent-detail">
           <div className="section-heading-simple">
             <div className="section-icon icon-blue"><EyeIcon /></div>
-            <div><span className="section-kicker">TRANSPARENCY</span><h3>What is shared</h3></div>
+            <div><span className="section-kicker">TRANSPARENCY</span><h3>What Is Shared vs. What Is Never Shared</h3></div>
           </div>
           <p className="consent-intro">
             Only consented, aggregated QR cash-flow metrics are used to explain a credit request.
           </p>
-          <ul className="shared-list">
-            {[
-              "30-day and 7-day average QR inflows",
-              "Consistency score and unique hashed-payer count",
-              "Net surplus, safe loan cap, and recurring bill estimate",
-              "Risk-card summary for an individual lender",
-            ].map((item) => (
-              <li key={item}><CheckCircle2 size={16} />{item}</li>
-            ))}
-          </ul>
-          <div className="not-shared">
-            <LockKeyhole size={17} />
-            <div><b>Never shared or stored</b><span>Raw customer or supplier names, phone numbers, UPI IDs, or transaction-level statements.</span></div>
+          <div className="consent-data-table-wrap">
+            <table className="consent-data-table">
+              <thead>
+                <tr><th>Shared · Aggregated Only</th><th>Never Shared</th></tr>
+              </thead>
+              <tbody>
+                {[
+                  ["30-day QR avg", "Customer names"],
+                  ["Consistency %", "Phone numbers"],
+                  ["Unique-Payer Ratio", "Raw UPI IDs"],
+                  ["Net Surplus", "Row-level transaction logs"],
+                  ["Safe Loan Cap", "—"],
+                ].map(([shared, blocked]) => (
+                  <tr key={shared}>
+                    <td><CheckCircle2 size={13} />{shared}</td>
+                    <td><LockKeyhole size={13} />{blocked}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
+          <div className="zero-pii-badge"><ShieldCheck size={15} /><b>Zero-PII Hashing</b><span>Payer identity: Only SHA-256 <code>counterparty_hash</code> stored · No names, phones, or UPI IDs exposed.</span></div>
           <div className="consent-scope">
             <span>CONSENT SCOPE</span>
             <code>{CONSENT_SCOPE}</code>
@@ -2583,9 +2638,9 @@ function ConsentView({
             <div><span className="section-kicker">EXACTLY 3 PARTIES</span><h3>Who receives the data</h3></div>
           </div>
           <div className="party-list">
-            <PartyItem number="01" title="AI Risk Engine" detail="Supabase + LLM Edge Function · aggregated metrics only" icon={<Activity size={17} />} />
-            <PartyItem number="02" title="Licensed NBFC-P2P Partner" detail="KYC, exposure checks, and T+1 escrow settlement" icon={<Landmark size={17} />} />
-            <PartyItem number="03" title="Individual P2P Lenders" detail="Risk Card summary only · no raw transactions" icon={<Handshake size={17} />} />
+            <PartyItem number="01" title="Paytm Setu AI Risk Engine" detail="Receives aggregated metrics only; never raw UPI IDs, names, or phone numbers." icon={<Activity size={17} />} />
+            <PartyItem number="02" title="Licensed NBFC-P2P Partner" detail="Handles KYC, exposure caps, lending, and T+1 escrow settlement." icon={<Landmark size={17} />} />
+            <PartyItem number="03" title="Individual Lenders" detail="View only the anonymized AI Risk Card summary; no customer lists or raw rows." icon={<Handshake size={17} />} />
           </div>
           <div className="party-compliance"><Shield size={15} /> No pooled funds. No guaranteed returns.</div>
         </section>
@@ -2597,37 +2652,40 @@ function ConsentView({
             <div className="section-icon icon-amber"><Clock3 size={18} /></div>
             <div><span className="section-kicker">AUDIT TRAIL</span><h3>Consent history</h3></div>
           </div>
-          <button
-            className={`button ${active ? "button-danger" : "button-primary"}`}
-            onClick={onToggle}
-            disabled={busy}
-          >
-            {busy ? <RefreshCw className="animate-spin" size={15} /> : active ? <LockKeyhole size={15} /> : <Check size={15} />}
-            {active ? "Revoke consent" : "Grant consent again"}
-          </button>
+          <div className="audit-heading-actions">
+            <button className="button button-outline button-small" onClick={exportAuditLog} disabled={auditEvents.length === 0}>
+              <ArrowDownRight size={14} /> Export Audit Log (JSON)
+            </button>
+            <button
+              className={`button ${active ? "button-danger" : "button-primary"}`}
+              onClick={active ? () => setConfirmRevoke(true) : () => onToggle(false)}
+              disabled={busy}
+            >
+              {busy ? <RefreshCw className="animate-spin" size={15} /> : active ? <LockKeyhole size={15} /> : <Check size={15} />}
+              {active ? "Revoke Consent" : "Grant Consent"}
+            </button>
+          </div>
         </div>
         <p className="audit-subtitle">
           {active
-            ? `${merchant.name} has an active QR cash-flow summary consent. Revoking stops future reads for loan offers.`
+            ? "Consent is active for aggregated QR metrics. Revocation hides the Risk Card and pauses proactive nudges immediately."
             : "Consent is revoked. No new cash-flow data is being fetched for future loan offers."}
         </p>
         {auditEvents.length > 0 ? (
-          <div className="audit-list">
-            {auditEvents.map((event) => (
-              <div className="audit-row" key={event.id}>
-                <span className={`audit-marker ${event.revoked ? "audit-marker-revoked" : ""}`}>
-                  {event.revoked ? <X size={13} /> : <Check size={13} />}
-                </span>
-                <div className="audit-event">
-                  <b>{event.action}</b>
-                  <span>{formatDate(event.timestamp)}</span>
-                </div>
-                <code>{event.scope}</code>
-                <span className={`audit-state ${event.revoked ? "audit-state-revoked" : ""}`}>
-                  {event.revoked ? "Revoked" : "Granted"}
-                </span>
-              </div>
-            ))}
+          <div className="audit-table-wrap">
+            <table className="consent-audit-table">
+              <thead><tr><th>Timestamp · IST</th><th>Action</th><th>Scope</th><th>Status</th></tr></thead>
+              <tbody>
+                {auditEvents.map((event) => (
+                  <tr key={event.id}>
+                    <td>{formatAuditTimestamp(event.timestamp)}</td>
+                    <td><code>{event.action}</code></td>
+                    <td>{event.scope}</td>
+                    <td><span className={`audit-state ${event.status === "Revoked" ? "audit-state-revoked" : ""}`}>{event.status}</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         ) : (
           <div className="audit-empty"><Clock3 size={17} /> No consent events recorded yet.</div>
@@ -2638,6 +2696,33 @@ function ConsentView({
         <Info size={15} />
         Consent is purpose-specific and can be withdrawn at any time. Existing loan records and lender obligations are not erased by revocation.
       </div>
+
+      {confirmRevoke && (
+        <div className="modal-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget && !busy) setConfirmRevoke(false);
+        }}>
+          <section className="consent-revoke-modal" role="dialog" aria-modal="true" aria-labelledby="consent-revoke-title">
+            <span className="section-kicker">DPDP CONSENT</span>
+            <h2 id="consent-revoke-title">Revoke aggregated metrics consent?</h2>
+            <p>Your Risk Card will be hidden from lenders, and proactive Moment-of-Need nudges will pause immediately. You can grant consent again later.</p>
+            <div className="pledge-modal-actions">
+              <button className="button button-outline" type="button" onClick={() => setConfirmRevoke(false)} disabled={busy}>Keep Consent</button>
+              <button
+                className="button button-danger"
+                type="button"
+                onClick={() => {
+                  setConfirmRevoke(false);
+                  onToggle(true);
+                }}
+                disabled={busy}
+              >
+                {busy ? <RefreshCw size={15} className="animate-spin" /> : <LockKeyhole size={15} />}
+                Revoke Consent
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }
